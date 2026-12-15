@@ -1,0 +1,25 @@
+replicaCount: 1
+
+# Inherited automatically from ./config/nodes.env (REGISTRY_HOST:REGISTRY_PORT)
+# via `k8s-ctl deploy` (--set global.imageRegistry=...). Leave empty in Git.
+global:
+  imageRegistry: ""
+
+image:
+  registry: ""
+  repository: library/wordlearn-web
+  tag: v0.1.0
+  pullPolicy: IfNotPresent
+
+service:
+  type: ClusterIP
+  port: 80
+  targetPort: 8080
+
+resources:
+  requests:
+    cpu: 25m
+    memory: 32Mi
+  limits:
+    cpu: 200m
+    memory: 128Mi

@@ -1,0 +1,4 @@
+.env
+.last_built_image
+dist/
+.DS_Store

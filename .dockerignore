@@ -1,0 +1,11 @@
+.git
+.gitignore
+.env
+.env.example
+.last_built_image
+chart/
+package.yaml
+publish.sh
+README.md
+VERSION
+dist/assets/assets/dictionary.db

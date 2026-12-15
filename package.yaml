@@ -1,0 +1,35 @@
+# ==============================================================================
+# Declarative Build, Helm Deploy & Cloudflare Tunnel Manifest (k8s-ctl)
+# Location: ./package.yaml
+# ==============================================================================
+location: .
+project: library
+
+build:
+  on_demand: true
+  bump: patch
+
+images:
+  - name: wordlearn-web
+    path: .
+    helm_image_key: image
+
+deploy:
+  type: helm
+  namespace: wordlearn-web
+  helm:
+    release: wordlearn-web
+    chart: ./chart
+    values:
+      - ./chart/values.yaml
+    create_namespace: true
+    wait: true
+    timeout: 5m
+
+tunnel:
+  enabled: true
+  namespace: cloudflared
+  replicas: 2
+  expose:
+    - hostname: "wordlearn.${CF_DOMAIN}"
+      service: "http://wordlearn-web.wordlearn-web.svc.cluster.local:80"
