@@ -17,6 +17,8 @@ CLI_BASE_HREF=""
 SKIP_FLUTTER_BUILD=false
 BUILD_ONLY=false
 DISABLE_TUNNEL=false
+SKIP_ADS=false
+STRICT_ADS=false
 DRY_RUN=false
 UNDEPLOY=false
 
@@ -36,6 +38,8 @@ Options:
   --skip-flutter-build   Reuse existing <flutter>/build/web without running flutter build
   --build-only           Prepare ./dist only; do not invoke k8s-ctl deploy
   --no-tunnel            Deploy without Cloudflare Tunnel exposure (ClusterIP only)
+  --skip-ads             Skip AdSense ad-unit provisioning and HTML/ads.txt injection
+  --strict-ads           Fail publish if AdSense API lookup/create returns an error
   --dry-run              Validate config/Helm chart and print resolved deploy command
   --undeploy             Tear down Helm release and Cloudflare Tunnel route via k8s-ctl
   -h, --help             Show this help message
@@ -85,6 +89,14 @@ parse_args() {
         ;;
       --no-tunnel)
         DISABLE_TUNNEL=true
+        shift
+        ;;
+      --skip-ads)
+        SKIP_ADS=true
+        shift
+        ;;
+      --strict-ads)
+        STRICT_ADS=true
         shift
         ;;
       --dry-run)
@@ -234,26 +246,36 @@ sync_dist_from_flutter() {
 rewrite_seo_urls() {
   local dist_dir="${SUBMODULE_DIR}/dist"
   local target_origin="$1"
-  [[ -z "${target_origin}" ]] && return 0
+  local support_email="${2:-}"
+  [[ -z "${target_origin}" && -z "${support_email}" ]] && return 0
 
   python3 -c '
-import os, sys
+import datetime, os, re, sys
 
 dist_dir = sys.argv[1]
 origin = sys.argv[2].rstrip("/")
+support_email = sys.argv[3].strip()
 old_origin = "https://word-le-earn.web.app"
+old_email = "support@word-le-earn.web.app"
+today = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
 
-for rel in ("index.html", "sitemap.xml", "robots.txt"):
+for rel in ("index.html", "privacy.html", "terms.html", "sitemap.xml", "robots.txt", "llms.txt", "llms-full.txt"):
     path = os.path.join(dist_dir, rel)
     if not os.path.isfile(path):
         continue
     with open(path, "r", encoding="utf-8") as f:
         content = f.read()
-    updated = content.replace(old_origin, origin)
+    updated = content
+    if origin:
+        updated = updated.replace(old_origin, origin)
+    if support_email:
+        updated = updated.replace(old_email, support_email)
+    if rel == "sitemap.xml":
+        updated = re.sub(r"<lastmod>\d{4}-\d{2}-\d{2}</lastmod>", f"<lastmod>{today}</lastmod>", updated)
     if updated != content:
         with open(path, "w", encoding="utf-8") as f:
             f.write(updated)
-' "${dist_dir}" "${target_origin}"
+' "${dist_dir}" "${target_origin}" "${support_email}"
 }
 
 main() {
@@ -337,23 +359,60 @@ main() {
     exit 1
   fi
 
+  local ads_script="${SUBMODULE_DIR}/scripts/ensure_ads.py"
+  local ads_args=(--env-file "${ENV_FILE}")
+  [[ "${STRICT_ADS}" == "true" ]] && ads_args+=(--strict)
+
+  local firebase_script="${SUBMODULE_DIR}/scripts/configure_firebase_web.py"
+  local firebase_has_overrides=false
+  if [[ -n "${FIREBASE_WEB_API_KEY:-}" || -n "${FIREBASE_WEB_AUTH_DOMAIN:-}" || -n "${FIREBASE_WEB_PROJECT_ID:-}" || -n "${FIREBASE_WEB_STORAGE_BUCKET:-}" || -n "${FIREBASE_WEB_MESSAGING_SENDER_ID:-}" || -n "${FIREBASE_WEB_APP_ID:-}" || -n "${FIREBASE_WEB_MEASUREMENT_ID:-}" ]]; then
+    firebase_has_overrides=true
+  fi
+
   if [[ "${DRY_RUN}" != "true" ]]; then
     if [[ "${SKIP_FLUTTER_BUILD}" != "true" ]]; then
       if ! command -v flutter >/dev/null 2>&1; then
         log_err "flutter command not found on PATH."
         exit 1
       fi
+      local flutter_args=(build web --release --base-href "${base_href}")
+      if [[ "${SKIP_ADS}" != "true" ]]; then
+        [[ -n "${ADSENSE_CLIENT_ID:-}" ]] && flutter_args+=(--dart-define="ADSENSE_CLIENT_ID=${ADSENSE_CLIENT_ID}")
+        [[ -n "${ADSENSE_BANNER_SLOT:-}" ]] && flutter_args+=(--dart-define="ADSENSE_BANNER_SLOT=${ADSENSE_BANNER_SLOT}")
+        [[ -n "${ADSENSE_DETAIL_SLOT:-}" ]] && flutter_args+=(--dart-define="ADSENSE_DETAIL_SLOT=${ADSENSE_DETAIL_SLOT}")
+        [[ -n "${ADSENSE_TEST_MODE:-}" ]] && flutter_args+=(--dart-define="ADSENSE_TEST_MODE=${ADSENSE_TEST_MODE}")
+      fi
+      [[ -n "${FIREBASE_WEB_API_KEY:-}" ]] && flutter_args+=(--dart-define="FIREBASE_WEB_API_KEY=${FIREBASE_WEB_API_KEY}")
+      [[ -n "${FIREBASE_WEB_AUTH_DOMAIN:-}" ]] && flutter_args+=(--dart-define="FIREBASE_WEB_AUTH_DOMAIN=${FIREBASE_WEB_AUTH_DOMAIN}")
+      [[ -n "${FIREBASE_WEB_PROJECT_ID:-}" ]] && flutter_args+=(--dart-define="FIREBASE_WEB_PROJECT_ID=${FIREBASE_WEB_PROJECT_ID}")
+      [[ -n "${FIREBASE_WEB_STORAGE_BUCKET:-}" ]] && flutter_args+=(--dart-define="FIREBASE_WEB_STORAGE_BUCKET=${FIREBASE_WEB_STORAGE_BUCKET}")
+      [[ -n "${FIREBASE_WEB_MESSAGING_SENDER_ID:-}" ]] && flutter_args+=(--dart-define="FIREBASE_WEB_MESSAGING_SENDER_ID=${FIREBASE_WEB_MESSAGING_SENDER_ID}")
+      [[ -n "${FIREBASE_WEB_APP_ID:-}" ]] && flutter_args+=(--dart-define="FIREBASE_WEB_APP_ID=${FIREBASE_WEB_APP_ID}")
+      [[ -n "${FIREBASE_WEB_MEASUREMENT_ID:-}" ]] && flutter_args+=(--dart-define="FIREBASE_WEB_MEASUREMENT_ID=${FIREBASE_WEB_MEASUREMENT_ID}")
       log_info "Building Flutter web release in ${flutter_dir} (--base-href ${base_href})..."
-      (cd "${flutter_dir}" && flutter build web --release --base-href "${base_href}")
+      (cd "${flutter_dir}" && flutter "${flutter_args[@]}")
     else
       log_info "Skipping Flutter build (--skip-flutter-build); reusing ${flutter_dir}/build/web"
+      if [[ "${firebase_has_overrides}" == "true" ]]; then
+        log_info "Note: --skip-flutter-build is active; FIREBASE_WEB_* --dart-define overrides require a Flutter build to update main.dart.js (dist/firebase-messaging-sw.js will still be updated)."
+      fi
     fi
 
     log_info "Syncing web artifacts into ${SUBMODULE_DIR}/dist (excluding native dictionary.db)..."
     sync_dist_from_flutter "${flutter_dir}/build/web"
-    if [[ -n "${web_origin}" ]]; then
-      log_info "Rewriting SEO canonical/sitemap URLs to ${web_origin}..."
-      rewrite_seo_urls "${web_origin}"
+    if [[ -n "${web_origin}" || -n "${SUPPORT_EMAIL:-}" ]]; then
+      log_info "Rewriting SEO canonical/sitemap/legal URLs (${web_origin:-default origin})..."
+      rewrite_seo_urls "${web_origin}" "${SUPPORT_EMAIL:-}"
+    fi
+    if [[ -f "${firebase_script}" ]]; then
+      local firebase_args=(--dist-dir "${SUBMODULE_DIR}/dist" --env-file "${ENV_FILE}")
+      [[ -n "${web_origin}" ]] && firebase_args+=(--web-origin "${web_origin}")
+      log_info "Configuring Firebase Web settings in ${SUBMODULE_DIR}/dist..."
+      python3 "${firebase_script}" "${firebase_args[@]}"
+    fi
+    if [[ "${SKIP_ADS}" != "true" && -f "${ads_script}" ]]; then
+      log_info "Provisioning web AdSense configuration into ${SUBMODULE_DIR}/dist..."
+      python3 "${ads_script}" --dist-dir "${SUBMODULE_DIR}/dist" "${ads_args[@]}"
     fi
   fi
 
@@ -362,14 +421,17 @@ main() {
     exit 0
   fi
 
-  local deploy_args=("${SUBMODULE_DIR}" --build --namespace "${k8s_namespace}")
-  if [[ "${enable_tunnel}" == "true" && -n "${web_hostname}" ]]; then
-    deploy_args+=(--tunnel --hostname "${web_hostname}")
-  else
-    deploy_args+=(--no-tunnel)
-  fi
+  local deploy_args=("${SUBMODULE_DIR}" --build --namespace "${k8s_namespace}" --no-tunnel)
   if [[ -n "${k8s_dns_env_resolved}" ]]; then
     deploy_args+=(--env-file "${k8s_dns_env_resolved}")
+  fi
+
+  local expose_args=()
+  if [[ "${enable_tunnel}" == "true" && -n "${web_hostname}" ]]; then
+    expose_args=(wordlearn-web "${web_hostname}" -n "${k8s_namespace}")
+    if [[ -n "${k8s_dns_env_resolved}" ]]; then
+      expose_args+=(--env-file "${k8s_dns_env_resolved}")
+    fi
   fi
 
   if [[ "${DRY_RUN}" == "true" ]]; then
@@ -385,12 +447,27 @@ main() {
     if command -v helm >/dev/null 2>&1; then
       helm lint "${SUBMODULE_DIR}/chart"
     fi
+    if [[ -f "${firebase_script}" ]]; then
+      local firebase_dry_args=(--dry-run --env-file "${ENV_FILE}")
+      [[ -n "${web_origin}" ]] && firebase_dry_args+=(--web-origin "${web_origin}")
+      python3 "${firebase_script}" "${firebase_dry_args[@]}"
+    fi
+    if [[ "${SKIP_ADS}" != "true" && -f "${ads_script}" ]]; then
+      python3 "${ads_script}" --dry-run "${ads_args[@]}"
+    fi
     log_info "[dry-run] Would run: ${k8s_ctl} deploy ${deploy_args[*]}"
+    if [[ ${#expose_args[@]} -gt 0 ]]; then
+      log_info "[dry-run] Would run: ${k8s_ctl} expose ${expose_args[*]}"
+    fi
     exit 0
   fi
 
   log_info "Publishing WordLearn Web to Kubernetes via ${k8s_ctl}..."
-  exec "${k8s_ctl}" deploy "${deploy_args[@]}"
+  "${k8s_ctl}" deploy "${deploy_args[@]}"
+  if [[ ${#expose_args[@]} -gt 0 ]]; then
+    log_info "Exposing Service wordlearn-web in namespace '${k8s_namespace}' via Cloudflare Tunnel..."
+    exec "${k8s_ctl}" expose "${expose_args[@]}"
+  fi
 }
 
 main "$@"
