@@ -1,4 +1,13 @@
+# Secrets & local configuration
 .env
-.last_built_image
-dist/
+**/.env
+android/*.json
+android/**/*.json
+
+# Build & runtime artifacts
+web/dist/
+web/.last_built_image
+__pycache__/
+**/__pycache__/
+*.pyc
 .DS_Store
