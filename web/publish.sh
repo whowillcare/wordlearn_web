@@ -426,6 +426,8 @@ main() {
     deploy_args+=(--env-file "${k8s_dns_env_resolved}")
   fi
 
+  local version_file="${WEB_VERSION_FILE:-${flutter_dir}/VERSION}"
+
   local expose_args=()
   if [[ "${enable_tunnel}" == "true" && -n "${web_hostname}" ]]; then
     expose_args=(wordlearn-web "${web_hostname}" -n "${k8s_namespace}")
@@ -438,6 +440,7 @@ main() {
     log_info "Resolved Configuration:"
     log_info "  Flutter Dir : ${flutter_dir}"
     log_info "  Submodule   : ${SUBMODULE_DIR}"
+    log_info "  Version File: ${version_file}"
     log_info "  k8s-ctl     : ${k8s_ctl}"
     log_info "  Namespace   : ${k8s_namespace}"
     log_info "  WEB_URL     : ${web_url:-<unset>}"
@@ -462,8 +465,25 @@ main() {
     exit 0
   fi
 
+  _SYNC_VERSION_SRC="${version_file}"
+  _SYNC_VERSION_CTX="${SUBMODULE_DIR}/VERSION"
+  sync_back_version() {
+    if [[ -n "${_SYNC_VERSION_CTX:-}" && -f "${_SYNC_VERSION_CTX}" ]]; then
+      mkdir -p "$(dirname "${_SYNC_VERSION_SRC}")"
+      cp "${_SYNC_VERSION_CTX}" "${_SYNC_VERSION_SRC}"
+      rm -f "${_SYNC_VERSION_CTX}"
+    fi
+  }
+  trap sync_back_version EXIT
+
+  if [[ -f "${version_file}" ]]; then
+    cp "${version_file}" "${_SYNC_VERSION_CTX}"
+  fi
+
   log_info "Publishing WordLearn Web to Kubernetes via ${k8s_ctl}..."
   "${k8s_ctl}" deploy "${deploy_args[@]}"
+  sync_back_version
+  trap - EXIT
   if [[ ${#expose_args[@]} -gt 0 ]]; then
     log_info "Exposing Service wordlearn-web in namespace '${k8s_namespace}' via Cloudflare Tunnel..."
     exec "${k8s_ctl}" expose "${expose_args[@]}"

@@ -7,6 +7,7 @@ android/**/*.json
 # Build & runtime artifacts
 web/dist/
 web/.last_built_image
+web/VERSION
 __pycache__/
 **/__pycache__/
 *.pyc
