@@ -82,13 +82,27 @@ def normalize_client_id(raw: str) -> tuple[str, str]:
     return cleaned, cleaned[len("ca-") :] if cleaned.startswith("ca-") else cleaned
 
 
+def normalize_slot_id(raw: str) -> str:
+    """Return bare numeric AdSense slot ID from raw value, resource name, or reportingDimensionId."""
+    cleaned = raw.strip()
+    if not cleaned:
+        return ""
+    if "/adunits/" in cleaned:
+        cleaned = cleaned.rsplit("/adunits/", 1)[-1].strip()
+    if ":" in cleaned:
+        cleaned = cleaned.rsplit(":", 1)[-1].strip()
+    return cleaned
+
+
 def extract_slot_id(ad_unit: dict[str, Any]) -> str:
-    reporting_id = str(ad_unit.get("reportingDimensionId") or "").strip()
-    if reporting_id:
-        return reporting_id
     name = str(ad_unit.get("name") or "").strip()
     if "/adunits/" in name:
-        return name.rsplit("/adunits/", 1)[-1].strip()
+        slot = normalize_slot_id(name)
+        if slot:
+            return slot
+    reporting_id = str(ad_unit.get("reportingDimensionId") or "").strip()
+    if reporting_id:
+        return normalize_slot_id(reporting_id)
     return ""
 
 
@@ -230,9 +244,10 @@ def create_display_ad_unit(
     payload = json.dumps(
         {
             "displayName": display_name,
+            "state": "ACTIVE",
             "contentAdsSettings": {
                 "type": "DISPLAY",
-                "size": "RESPONSIVE",
+                "size": "320x50",
             },
         }
     ).encode("utf-8")
@@ -271,11 +286,17 @@ def resolve_ad_units(
         "banner": cfg.get("ADSENSE_BANNER_UNIT_NAME", "").strip() or "WordLearn Web Banner",
         "detail": cfg.get("ADSENSE_DETAIL_UNIT_NAME", "").strip() or "WordLearn Web Detail",
     }
+    raw_banner_slot = cfg.get("ADSENSE_BANNER_SLOT", "").strip()
+    raw_detail_slot = cfg.get("ADSENSE_DETAIL_SLOT", "").strip()
     slots = {
-        "banner": cfg.get("ADSENSE_BANNER_SLOT", "").strip(),
-        "detail": cfg.get("ADSENSE_DETAIL_SLOT", "").strip(),
+        "banner": normalize_slot_id(raw_banner_slot),
+        "detail": normalize_slot_id(raw_detail_slot),
     }
     discovered_env_updates: dict[str, str] = {}
+    if raw_banner_slot and slots["banner"] != raw_banner_slot:
+        discovered_env_updates["ADSENSE_BANNER_SLOT"] = slots["banner"]
+    if raw_detail_slot and slots["detail"] != raw_detail_slot:
+        discovered_env_updates["ADSENSE_DETAIL_SLOT"] = slots["detail"]
     missing_keys = [key for key, val in slots.items() if not val]
 
     if missing_keys:
@@ -336,12 +357,29 @@ def resolve_ad_units(
                 except Exception:
                     pass
                 if exc.code == 403:
-                    msg = (
-                        "AdSense API returned HTTP 403 (Google restricts "
-                        "accounts.adclients.adunits.create to AdSense for Platforms accounts). "
-                        "Create Display ad units in AdSense Console and set ADSENSE_BANNER_SLOT / "
-                        "ADSENSE_DETAIL_SLOT in .env, or rely on Auto Ads via adsbygoogle.js + ads.txt."
-                    )
+                    api_msg = ""
+                    try:
+                        parsed_err = json.loads(err_body) if err_body else {}
+                        if isinstance(parsed_err, dict):
+                            err_obj = parsed_err.get("error")
+                            if isinstance(err_obj, dict):
+                                api_msg = str(err_obj.get("message") or "").strip()
+                    except Exception:
+                        api_msg = ""
+                    if "SERVICE_DISABLED" in err_body:
+                        msg = (
+                            f"AdSense API returned HTTP 403 (SERVICE_DISABLED): "
+                            f"{api_msg or err_body or exc.reason}"
+                        )
+                    else:
+                        detail = f" Google API message: {api_msg}" if api_msg else ""
+                        msg = (
+                            "AdSense API returned HTTP 403 (Google restricts "
+                            "accounts.adclients.adunits.create to AdSense for Platforms accounts). "
+                            "Create Display ad units in AdSense Console and set ADSENSE_BANNER_SLOT / "
+                            "ADSENSE_DETAIL_SLOT in .env, or rely on Auto Ads via adsbygoogle.js + ads.txt."
+                            f"{detail}"
+                        )
                 else:
                     msg = f"AdSense API HTTP {exc.code}: {err_body or exc.reason}"
                 if strict:

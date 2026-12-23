@@ -135,7 +135,9 @@ class EnsureAdsTests(unittest.TestCase):
                 )
             body = json.loads(req.data.decode("utf-8"))
             self.assertEqual(body["displayName"], "WordLearn Web Detail")
+            self.assertEqual(body["state"], "ACTIVE")
             self.assertEqual(body["contentAdsSettings"]["type"], "DISPLAY")
+            self.assertEqual(body["contentAdsSettings"]["size"], "320x50")
             return _FakeResponse(
                 {
                     "reportingDimensionId": "6666",
@@ -179,6 +181,74 @@ class EnsureAdsTests(unittest.TestCase):
 
         with self.assertRaises(RuntimeError):
             ensure_ads.resolve_ad_units(cfg, strict=True, urlopen_fn=fake_urlopen)
+
+    def test_api_403_service_disabled_surfaces_exact_message(self) -> None:
+        cfg = {
+            "ADSENSE_CLIENT_ID": "ca-pub-1234567890123456",
+            "ADSENSE_API_TOKEN": "token-abc",
+        }
+        disabled_payload = json.dumps(
+            {
+                "error": {
+                    "code": 403,
+                    "message": "AdSense Management API is disabled. Enable it at https://console.developers.google.com/apis/api/adsense.googleapis.com",
+                    "status": "PERMISSION_DENIED",
+                    "details": [{"reason": "SERVICE_DISABLED"}],
+                }
+            }
+        ).encode("utf-8")
+
+        def fake_urlopen(req, timeout=20):  # type: ignore[no-untyped-def]
+            raise urllib.error.HTTPError(
+                req.full_url,
+                403,
+                "Forbidden",
+                hdrs=None,
+                fp=io.BytesIO(disabled_payload),
+            )
+
+        with self.assertRaises(RuntimeError) as ctx:
+            ensure_ads.resolve_ad_units(cfg, strict=True, urlopen_fn=fake_urlopen)
+        err_text = str(ctx.exception)
+        self.assertIn("SERVICE_DISABLED", err_text)
+        self.assertIn("console.developers.google.com/apis/api/adsense.googleapis.com", err_text)
+        self.assertNotIn("adunits.create", err_text)
+
+    def test_extract_and_normalize_strips_client_prefix(self) -> None:
+        self.assertEqual(
+            ensure_ads.extract_slot_id(
+                {"reportingDimensionId": "ca-pub-8206163326690873:6243695204"}
+            ),
+            "6243695204",
+        )
+        self.assertEqual(
+            ensure_ads.extract_slot_id(
+                {
+                    "name": "accounts/pub-8206163326690873/adclients/ca-pub-8206163326690873/adunits/9496544504",
+                    "reportingDimensionId": "ca-pub-8206163326690873:9496544504",
+                }
+            ),
+            "9496544504",
+        )
+
+        ads_config, updates = ensure_ads.resolve_ad_units(
+            {
+                "ADSENSE_CLIENT_ID": "ca-pub-8206163326690873",
+                "ADSENSE_BANNER_SLOT": "ca-pub-8206163326690873:6243695204",
+                "ADSENSE_DETAIL_SLOT": "ca-pub-8206163326690873:9496544504",
+            }
+        )
+        self.assertEqual(
+            ads_config["slots"],
+            {"banner": "6243695204", "detail": "9496544504"},
+        )
+        self.assertEqual(
+            updates,
+            {
+                "ADSENSE_BANNER_SLOT": "6243695204",
+                "ADSENSE_DETAIL_SLOT": "9496544504",
+            },
+        )
 
     def test_disabled_or_missing_client_makes_no_changes(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
