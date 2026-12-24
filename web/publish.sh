@@ -327,7 +327,7 @@ sync_dist_from_project() {
 
   mkdir -p "${dist_dir}"
   if command -v rsync >/dev/null 2>&1; then
-    rsync -a --delete "${rsync_excludes[@]}" "${build_web_dir}/" "${dist_dir}/"
+    rsync -a --delete --delete-excluded "${rsync_excludes[@]}" "${build_web_dir}/" "${dist_dir}/"
   else
     rm -rf "${dist_dir}"
     mkdir -p "${dist_dir}"
@@ -377,6 +377,110 @@ for rel in ("index.html", "privacy.html", "terms.html", "sitemap.xml", "robots.t
         with open(path, "w", encoding="utf-8") as f:
             f.write(updated)
 ' "${dist_dir}" "${target_origin}" "${support_email}" "${source_origin}" "${source_email}"
+}
+
+compute_target_web_version() {
+  local version_file="$1"
+  local fallback_version="$2"
+  local will_bump="$3"
+  python3 -c '
+import os, re, sys
+
+version_file = sys.argv[1]
+fallback = sys.argv[2].strip()
+will_bump = sys.argv[3] == "true"
+
+def parse_semver(raw):
+    text = raw.strip().lstrip("vV").split("+", 1)[0].split("-", 1)[0].strip()
+    m = re.match(r"^(\d+)\.(\d+)\.(\d+)$", text)
+    if not m:
+        return None
+    return tuple(int(g) for g in m.groups())
+
+if os.path.isfile(version_file):
+    raw = open(version_file, "r", encoding="utf-8").read().strip()
+    semver = parse_semver(raw)
+    if semver is not None:
+        major, minor, patch = semver
+        if will_bump:
+            patch += 1
+        print(f"{major}.{minor}.{patch}")
+        sys.exit(0)
+    cleaned = raw.lstrip("vV").split("+", 1)[0].strip()
+    if cleaned:
+        print(cleaned)
+        sys.exit(0)
+
+semver = parse_semver(fallback)
+if semver is not None:
+    major, minor, patch = semver
+    print(f"{major}.{minor}.{patch}")
+else:
+    print(fallback.lstrip("vV").split("+", 1)[0].strip() or "0.1.0")
+' "${version_file}" "${fallback_version}" "${will_bump}"
+}
+
+stamp_web_version_and_cache_bust() {
+  local dist_dir="${SUBMODULE_DIR}/dist"
+  local target_version="$1"
+  [[ -z "${target_version}" ]] && return 0
+  python3 -c '
+import json, os, re, sys
+
+dist_dir = sys.argv[1]
+version = sys.argv[2].strip()
+image_tag = version if version.startswith(("v", "V")) else f"v{version}"
+
+version_json_path = os.path.join(dist_dir, "version.json")
+if os.path.isfile(version_json_path):
+    try:
+        with open(version_json_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            data = {}
+    except (OSError, json.JSONDecodeError):
+        data = {}
+    data["version"] = version
+    data["image_tag"] = image_tag
+    with open(version_json_path, "w", encoding="utf-8") as f:
+        json.dump(data, f, separators=(",", ":"))
+
+bootstrap_path = os.path.join(dist_dir, "flutter_bootstrap.js")
+if os.path.isfile(bootstrap_path):
+    with open(bootstrap_path, "r", encoding="utf-8") as f:
+        content = f.read()
+    updated = re.sub(
+        r"(\"mainJsPath\"\s*:\s*\")main\.dart\.js(\?[^\"]*)?(\")",
+        rf"\1main.dart.js?v={version}\3",
+        content,
+    )
+    updated = re.sub(
+        r"(\"mainWasmPath\"\s*:\s*\")main\.dart\.wasm(\?[^\"]*)?(\")",
+        rf"\1main.dart.wasm?v={version}\3",
+        updated,
+    )
+    updated = re.sub(
+        r"(\"jsSupportRuntimePath\"\s*:\s*\")main\.dart\.mjs(\?[^\"]*)?(\")",
+        rf"\1main.dart.mjs?v={version}\3",
+        updated,
+    )
+    if updated != content:
+        with open(bootstrap_path, "w", encoding="utf-8") as f:
+            f.write(updated)
+
+index_path = os.path.join(dist_dir, "index.html")
+if os.path.isfile(index_path):
+    with open(index_path, "r", encoding="utf-8") as f:
+        content = f.read()
+    updated = re.sub(
+        r"(src=\")flutter_bootstrap\.js(\?[^\"]*)?(\")",
+        rf"\1flutter_bootstrap.js?v={version}\3",
+        content,
+    )
+    if updated != content:
+        with open(index_path, "w", encoding="utf-8") as f:
+            f.write(updated)
+' "${dist_dir}" "${target_version}"
 }
 
 main() {
@@ -458,6 +562,12 @@ main() {
 
   local k8s_namespace="${RESOLVED_K8S_NAMESPACE}"
   local helm_release="${RESOLVED_HELM_RELEASE}"
+  local will_bump_version="false"
+  if [[ "${BUILD_ONLY}" != "true" && "${DRY_RUN}" != "true" && "${UNDEPLOY}" != "true" ]]; then
+    will_bump_version="true"
+  fi
+  local target_web_version=""
+  target_web_version="$(compute_target_web_version "${version_file}" "${RESOLVED_APP_VERSION}" "${will_bump_version}")"
   local js_build_cmd=""
   if [[ "${RESOLVED_APP_FRAMEWORK}" != "flutter" ]]; then
     js_build_cmd="$(resolve_js_web_build_cmd "${project_dir}" "${RESOLVED_APP_FRAMEWORK}" "${WEB_BUILD_CMD:-}")"
@@ -508,7 +618,7 @@ main() {
           log_err "flutter command not found on PATH."
           exit 1
         fi
-        local flutter_args=(build web --release --base-href "${base_href}")
+        local flutter_args=(build web --release --base-href "${base_href}" --build-name "${target_web_version}")
         if [[ "${SKIP_ADS}" != "true" ]]; then
           [[ -n "${ADSENSE_CLIENT_ID:-}" ]] && flutter_args+=(--dart-define="ADSENSE_CLIENT_ID=${ADSENSE_CLIENT_ID}")
           [[ -n "${ADSENSE_BANNER_SLOT:-}" ]] && flutter_args+=(--dart-define="ADSENSE_BANNER_SLOT=${ADSENSE_BANNER_SLOT}")
@@ -577,6 +687,8 @@ main() {
     web_build_dir="$(resolve_web_build_dir "${project_dir}" "${RESOLVED_APP_FRAMEWORK}" "${WEB_BUILD_DIR:-}")"
     log_info "Syncing web artifacts from ${web_build_dir} into ${SUBMODULE_DIR}/dist..."
     sync_dist_from_project "${web_build_dir}" "${WEB_EXCLUDE_ASSETS:-}"
+    log_info "Stamping web version.json and cache-busting query strings (v${target_web_version})..."
+    stamp_web_version_and_cache_bust "${target_web_version}"
     if [[ -n "${web_origin}" || -n "${SUPPORT_EMAIL:-}" ]]; then
       log_info "Rewriting SEO canonical/sitemap/legal URLs (${web_origin:-default origin})..."
       rewrite_seo_urls "${web_origin}" "${SUPPORT_EMAIL:-}" "${SEO_SOURCE_ORIGIN:-}" "${SEO_SOURCE_EMAIL:-}"
@@ -627,6 +739,7 @@ main() {
     log_info "  App Name    : ${RESOLVED_APP_NAME}"
     log_info "  Description : ${RESOLVED_APP_DESCRIPTION}"
     log_info "  Image Repo  : ${RESOLVED_IMAGE_REPOSITORY} (${RESOLVED_APP_VERSION})"
+    log_info "  Web Version : ${target_web_version}"
     log_info "  Helm Release: ${helm_release}"
     log_info "  Namespace   : ${k8s_namespace}"
     log_info "  Staging Dir : ${staging_dir}"
