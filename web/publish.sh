@@ -477,8 +477,26 @@ if os.path.isfile(index_path):
         rf"\1flutter_bootstrap.js?v={version}\3",
         content,
     )
+    updated = re.sub(
+        r"(href=\")(favicon\.png|favicon\.ico|icons/apple-touch-icon\.png)(\?[^\"]*)?(\")",
+        rf"\1\2?v={version}\4",
+        updated,
+    )
     if updated != content:
         with open(index_path, "w", encoding="utf-8") as f:
+            f.write(updated)
+
+manifest_path = os.path.join(dist_dir, "manifest.json")
+if os.path.isfile(manifest_path):
+    with open(manifest_path, "r", encoding="utf-8") as f:
+        content = f.read()
+    updated = re.sub(
+        r"(\"src\"\s*:\s*\")(icons/Icon-[^\"]+\.png)(\?[^\"]*)?(\")",
+        rf"\1\2?v={version}\4",
+        content,
+    )
+    if updated != content:
+        with open(manifest_path, "w", encoding="utf-8") as f:
             f.write(updated)
 ' "${dist_dir}" "${target_version}"
 }
