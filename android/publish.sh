@@ -33,6 +33,8 @@ CLI_DEPLOY_FIREBASE_RULES=""
 BUILD_ONLY=false
 VALIDATE_ONLY=false
 DRY_RUN=false
+DOCTOR=false
+SETUP=false
 
 show_usage() {
   cat << EOF
@@ -64,9 +66,13 @@ Options:
   --build-only           Build signed AAB only; do not upload to Play Console
   --validate-only        Upload to Play Console edit and run :validate without committing
   --dry-run              Validate config/signing setup and print resolved release plan
+  --doctor               Run 8-point build-to-publish readiness audit (via setup_wizard.py)
+  --setup                Run guided end-to-end onboarding wizard (via setup_wizard.py)
   -h, --help             Show this help message
 
 Examples:
+  ./deploy/android/publish.sh --doctor
+  ./deploy/android/publish.sh --setup
   cp deploy/android/.env.example deploy/android/.env && \$EDITOR deploy/android/.env
   ./deploy/android/publish.sh --dry-run
   ./deploy/android/publish.sh --framework react-native --project-dir ../my-rn-app --dry-run
@@ -167,6 +173,14 @@ parse_args() {
         DRY_RUN=true
         shift
         ;;
+      --doctor)
+        DOCTOR=true
+        shift
+        ;;
+      --setup)
+        SETUP=true
+        shift
+        ;;
       -h|--help)
         show_usage
         exit 0
@@ -264,8 +278,22 @@ main() {
     exit 1
   fi
 
-  local project_helper="${DEPLOY_DIR}/scripts/android_project.py"
   local effective_framework="${CLI_FRAMEWORK:-${APP_FRAMEWORK:-auto}}"
+  local wizard_script="${DEPLOY_DIR}/scripts/setup_wizard.py"
+  if [[ "${DOCTOR}" == "true" ]]; then
+    exec python3 "${wizard_script}" doctor \
+      --project-dir "${PROJECT_ROOT}" \
+      --framework "${effective_framework}" \
+      --env-file "${ENV_FILE}"
+  fi
+  if [[ "${SETUP}" == "true" ]]; then
+    exec python3 "${wizard_script}" run \
+      --project-dir "${PROJECT_ROOT}" \
+      --framework "${effective_framework}" \
+      --env-file "${ENV_FILE}"
+  fi
+
+  local project_helper="${DEPLOY_DIR}/scripts/android_project.py"
   local RESOLVED_APP_FRAMEWORK="" RESOLVED_PACKAGE_NAME="" RESOLVED_AAB_PATH=""
   local RESOLVED_HAS_ANDROID_DIR="false" RESOLVED_HAS_NPM_TEST="false"
   eval "$(python3 "${project_helper}" detect --project-dir "${PROJECT_ROOT}" --framework "${effective_framework}" --shell-exports)"

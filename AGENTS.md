@@ -12,7 +12,7 @@ This repository is a **reusable, application-independent** release toolkit mount
 ## Layout
 
 - `web/` — Builds web assets, renders Helm/`k8s-ctl` manifests into `.deploy-staging/`, rewrites SEO URLs, configures Firebase Web Option A auth proxy & AdSense, and deploys via `k8s-ctl` (Helm + Cloudflare Tunnel).
-- `android/` — Detects framework & `applicationId`, verifies signing, resolves AdMob IDs, bumps version, runs checks, builds a signed `.aab`, syncs Play Store listings/images/IAP SKUs, and publishes to Google Play Console.
+- `android/` — Detects framework & `applicationId`, audits/bootstraps setup (`--doctor`, `--setup` via `setup_wizard.py`), verifies signing, resolves AdMob IDs, bumps version, runs checks, builds a signed `.aab`, syncs Play Store listings/images/IAP SKUs, and publishes to Google Play Console.
 
 ## Framework Support Matrix
 

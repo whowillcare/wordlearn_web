@@ -91,6 +91,37 @@ class GoogleOAuthSetupTests(unittest.TestCase):
                 google_oauth_setup.load_oauth_client_json(sa_path)
             self.assertIn("PLAY_SERVICE_ACCOUNT_JSON", str(ctx.exception))
 
+            android_no_secret = os.path.join(tmpdir, "android_no_secret.json")
+            with open(android_no_secret, "w", encoding="utf-8") as handle:
+                json.dump(
+                    {
+                        "installed": {
+                            "client_id": "777-mob.apps.googleusercontent.com",
+                            "project_id": "demo-proj",
+                        }
+                    },
+                    handle,
+                )
+            with self.assertRaises(ValueError) as ctx_secret:
+                google_oauth_setup.load_oauth_client_json(android_no_secret)
+            msg = str(ctx_secret.exception)
+            self.assertIn("Desktop app", msg)
+            self.assertIn("+ Add secret", msg)
+            self.assertIn("project=demo-proj", msg)
+
+            parsed_override = google_oauth_setup.load_oauth_client_json(
+                android_no_secret, secret_override="GOCSPX-override"
+            )
+            self.assertEqual(parsed_override["client_secret"], "GOCSPX-override")
+            self.assertEqual(parsed_override["project_id"], "demo-proj")
+
+            flat_path = os.path.join(tmpdir, "flat.json")
+            with open(flat_path, "w", encoding="utf-8") as handle:
+                json.dump({"client_id": "888-flat.apps.googleusercontent.com"}, handle)
+            with self.assertRaises(ValueError) as ctx_flat:
+                google_oauth_setup.load_oauth_client_json(flat_path)
+            self.assertIn("Desktop app", str(ctx_flat.exception))
+
     def test_resolve_loopback_target_handles_installed_and_web_clients(self) -> None:
         self.assertEqual(
             google_oauth_setup.resolve_loopback_target({"client_kind": "installed"}, 0),

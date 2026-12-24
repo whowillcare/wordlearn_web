@@ -61,7 +61,7 @@ SCOPE_PROFILES: dict[str, list[str]] = {
 }
 
 
-def load_oauth_client_json(path: str) -> dict[str, Any]:
+def load_oauth_client_json(path: str, *, secret_override: str = "") -> dict[str, Any]:
     """Parse a Google Cloud OAuth 2.0 Client ID JSON (Desktop 'installed' or 'web')."""
     if not path or not os.path.isfile(path):
         raise FileNotFoundError(f"OAuth client JSON not found: {path}")
@@ -86,14 +86,44 @@ def load_oauth_client_json(path: str) -> dict[str, Any]:
             client_kind = "web"
 
     if section is None:
+        if isinstance(raw, dict) and raw.get("client_id"):
+            flat_project = str(raw.get("project_id") or "").strip()
+            console_url = (
+                f"https://console.cloud.google.com/auth/clients?project={flat_project}"
+                if flat_project
+                else "https://console.cloud.google.com/auth/clients"
+            )
+            raise ValueError(
+                f"OAuth client JSON in {path} has a top-level 'client_id' without an 'installed' or 'web' section. "
+                "This usually happens with an Android/iOS/raw OAuth JSON export. "
+                f"Create a 'Desktop app' OAuth 2.0 Client ID at {console_url} and download its JSON immediately."
+            )
         raise ValueError(
             f"Unrecognized OAuth client JSON structure in {path}; expected top-level 'installed' or 'web' object."
         )
 
+    project_id = str(section.get("project_id") or "").strip()
     client_id = str(section.get("client_id") or "").strip()
-    client_secret = str(section.get("client_secret") or "").strip()
-    if not client_id or not client_secret:
-        raise ValueError(f"OAuth client JSON in {path} is missing client_id or client_secret.")
+    client_secret = secret_override.strip() or str(section.get("client_secret") or "").strip()
+    if not client_id:
+        raise ValueError(f"OAuth client JSON in {path} is missing client_id.")
+    if not client_secret:
+        console_url = (
+            f"https://console.cloud.google.com/auth/clients?project={project_id}"
+            if project_id
+            else "https://console.cloud.google.com/auth/clients"
+        )
+        raise ValueError(
+            f"OAuth client JSON in {path} contains client_id ('{client_id}') but is missing 'client_secret'.\n"
+            "Common causes:\n"
+            "  1. Wrong client type: Android (and iOS) OAuth 2.0 Client IDs never include a client_secret "
+            "(Google omits secrets for mobile clients used only for in-app Sign-In). "
+            "Create a 'Desktop app' OAuth 2.0 Client ID instead (recommended — no redirect URI needed).\n"
+            "  2. Re-downloaded after creation: Google hides existing client secrets after the initial download. "
+            "Open the client, click '+ Add secret', and download the updated JSON immediately "
+            "(or pass --client-secret <secret> / set GOOGLE_OAUTH_CLIENT_SECRET).\n"
+            f"Cloud Console Clients page: {console_url}"
+        )
 
     raw_redirects = section.get("redirect_uris")
     redirect_uris = (
@@ -104,6 +134,7 @@ def load_oauth_client_json(path: str) -> dict[str, Any]:
 
     return {
         "client_kind": client_kind,
+        "project_id": project_id,
         "client_id": client_id,
         "client_secret": client_secret,
         "auth_uri": str(section.get("auth_uri") or DEFAULT_AUTH_URI),
@@ -752,6 +783,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Path to downloaded Google Cloud OAuth Client ID JSON (client_secret_*.json)",
     )
     parser.add_argument(
+        "--client-secret",
+        default="",
+        help="Optional OAuth client_secret override (or set GOOGLE_OAUTH_CLIENT_SECRET)",
+    )
+    parser.add_argument(
         "--profile",
         default="all",
         choices=sorted(SCOPE_PROFILES.keys()),
@@ -803,6 +839,10 @@ def main(argv: list[str] | None = None) -> int:
 
     fb_info = detect_firebase_setup(project_root)
 
+    client_secret_override = (
+        args.client_secret.strip() or os.environ.get("GOOGLE_OAUTH_CLIENT_SECRET", "").strip()
+    )
+
     if args.branding or args.open_branding:
         opt_client_cfg: dict[str, Any] | None = None
         opt_json = args.client_json.strip() or os.environ.get("GOOGLE_OAUTH_CLIENT_JSON", "").strip()
@@ -810,7 +850,9 @@ def main(argv: list[str] | None = None) -> int:
             expanded_json = os.path.expanduser(opt_json)
             if os.path.isfile(expanded_json):
                 try:
-                    opt_client_cfg = load_oauth_client_json(expanded_json)
+                    opt_client_cfg = load_oauth_client_json(
+                        expanded_json, secret_override=client_secret_override
+                    )
                 except Exception:
                     opt_client_cfg = None
         branding_info = collect_branding_info(
@@ -844,7 +886,9 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     try:
-        client_cfg = load_oauth_client_json(client_json_path)
+        client_cfg = load_oauth_client_json(
+            client_json_path, secret_override=client_secret_override
+        )
         scopes = resolve_scopes(args.profile, args.extra_scope)
     except Exception as exc:
         print(f"[google_oauth_setup] ERROR: {exc}", file=sys.stderr)

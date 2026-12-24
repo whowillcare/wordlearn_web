@@ -22,13 +22,25 @@ Builds a signed release `.aab` and publishes it to Google Play Console for **Flu
 4. **Expo managed projects**: Run `npx expo prebuild --platform android` before building with Gradle, or set `ANDROID_BUILD_CMD` (e.g., EAS local build).
 5. **First Play Console upload**: Play Developer API v3 cannot create brand-new apps — create the app shell in Play Console and upload the very first `.aab` manually to **Internal testing**.
 
-## One-Time Auth, Firebase & VIP Helpers
+## One-Time Setup, Doctor, Auth, Firebase & VIP Helpers
 
 ```bash
+# 1. Audit readiness from fresh build to Play publish
+./deploy/android/publish.sh --doctor
+
+# 2. Run guided onboarding (creates .env, metadata, optional upload keystore, prints API links)
+./deploy/android/publish.sh --setup
+
+# Individual wizard subcommands
+python3 deploy/android/scripts/setup_wizard.py init-env
+python3 deploy/android/scripts/setup_wizard.py init-keystore
+python3 deploy/android/scripts/setup_wizard.py init-metadata
+python3 deploy/android/scripts/setup_wizard.py enable-apis --apply
+
 # Check Firebase config & CLI login
 python3 deploy/android/scripts/google_oauth_setup.py --firebase-check-only
 
-# Authorize Desktop OAuth Client JSON across Play, AdMob, AdSense, and Firebase
+# Authorize Desktop app OAuth Client JSON across Play, AdMob, AdSense, and Firebase
 python3 deploy/android/scripts/google_oauth_setup.py \
   --client-json /path/to/client_secret.json --profile all --write-web-env
 
@@ -72,6 +84,7 @@ python3 deploy/android/scripts/manage_vip.py --help
 
 ## Troubleshooting
 
+- **OAuth JSON missing `client_secret` (only `client_id`)**: Either the downloaded client is an **Android**/**iOS** OAuth client (Google omits secrets for mobile clients) or it was re-downloaded after initial creation. Create a **Desktop app** OAuth 2.0 Client ID and download the JSON immediately, or click **+ Add secret** on the client and re-download (or pass `--client-secret <secret>`).
 - **HTTP 403 "this app does not have a contact email"**: Set `PLAY_CONTACT_EMAIL` in `deploy/android/.env` (Play Publisher API uses `PATCH` on `edits.details`).
 - **HTTP 404 package not found**: The app shell does not exist in Play Console yet; create it manually and upload the first `.aab` once.
 - **HTTP 409 SHA already exists in Firebase**: That keystore SHA-1 is already registered in another GCP/Firebase project — generate a dedicated upload keystore per app.

@@ -49,16 +49,42 @@ def read_keystore_shas(props_path: str) -> list[str]:
             k, v = stripped.split("=", 1)
             props[k.strip()] = v.strip()
 
-    store_file = props.get("storeFile", "")
+    store_file = (
+        props.get("storeFile")
+        or props.get("MYAPP_UPLOAD_STORE_FILE")
+        or props.get("UPLOAD_STORE_FILE")
+        or props.get("RELEASE_STORE_FILE")
+        or ""
+    )
     if not store_file:
-        raise ValueError(f"storeFile missing in {props_path}")
+        raise ValueError(f"storeFile (or MYAPP_UPLOAD_STORE_FILE) missing in {props_path}")
 
-    resolved = store_file
+    key_alias = (
+        props.get("keyAlias")
+        or props.get("MYAPP_UPLOAD_KEY_ALIAS")
+        or props.get("UPLOAD_KEY_ALIAS")
+        or props.get("RELEASE_KEY_ALIAS")
+        or ""
+    )
+    store_password = (
+        props.get("storePassword")
+        or props.get("MYAPP_UPLOAD_STORE_PASSWORD")
+        or props.get("UPLOAD_STORE_PASSWORD")
+        or props.get("RELEASE_STORE_PASSWORD")
+        or ""
+    )
+    if not key_alias or not store_password:
+        raise ValueError(
+            f"keyAlias/storePassword (or MYAPP_UPLOAD_KEY_ALIAS/MYAPP_UPLOAD_STORE_PASSWORD) missing in {props_path}"
+        )
+
+    resolved = os.path.expanduser(store_file)
     if not os.path.isabs(resolved):
         base_dir = os.path.dirname(os.path.abspath(props_path))
         for cand in (
-            os.path.join(base_dir, store_file),
-            os.path.join(base_dir, "app", store_file),
+            os.path.join(base_dir, resolved),
+            os.path.join(base_dir, "app", resolved),
+            os.path.join(os.path.dirname(base_dir), resolved),
         ):
             if os.path.isfile(cand):
                 resolved = cand
@@ -74,9 +100,9 @@ def read_keystore_shas(props_path: str) -> list[str]:
             "-keystore",
             resolved,
             "-alias",
-            props["keyAlias"],
+            key_alias,
             "-storepass",
-            props["storePassword"],
+            store_password,
         ],
         text=True,
     )
