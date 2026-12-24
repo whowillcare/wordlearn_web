@@ -224,6 +224,8 @@ def run_doctor(
     project_root: str,
     framework_override: str = "auto",
     env_file: str,
+    probe_apis: bool = True,
+    urlopen_fn: Any = None,
 ) -> dict[str, Any]:
     root = os.path.abspath(project_root)
     env_dir = os.path.dirname(os.path.abspath(env_file))
@@ -519,6 +521,89 @@ def run_doctor(
                 f"locales={','.join(sorted(listings.keys()))}, icon=ok, feature=ok, shots={shot_counts}",
             )
 
+    # 9. Google APIs & OAuth Permissions
+    doctor_project_id = _detect_project_id(root, env)
+    doctor_pkg = env.get("PLAY_PACKAGE_NAME", "").strip() or detected_pkg
+    doctor_admob_pub = ensure_admob.normalize_publisher_id(
+        env.get("ADMOB_PUBLISHER_ID", "").strip(),
+        env.get("ADMOB_ANDROID_APP_ID", "").strip(),
+    )
+    doctor_email = env.get("PLAY_CONTACT_EMAIL", "").strip() or "your Google account email"
+    proj_qs = f"?project={doctor_project_id}" if doctor_project_id else ""
+    if oauth_raw and refresh_tok and probe_apis:
+        oauth_path = _resolve_maybe_relative(oauth_raw, project_root=root, env_dir=env_dir)
+        try:
+            cfg = google_oauth_setup.load_oauth_client_json(
+                oauth_path, secret_override=secret_override
+            )
+            http_fn = urlopen_fn or google_oauth_setup.urllib.request.urlopen
+            tokens = google_oauth_setup.exchange_refresh_token(
+                cfg, refresh_tok, urlopen_fn=http_fn
+            )
+            access_tok = str(tokens["access_token"])
+            try:
+                granted_scopes = google_oauth_setup.verify_token_scopes(
+                    access_tok, urlopen_fn=http_fn
+                )
+            except Exception:
+                granted_scopes = None
+            probe_results = google_oauth_setup.probe_api_access(
+                access_tok,
+                scopes=google_oauth_setup.resolve_scopes("all"),
+                project_id=doctor_project_id,
+                package_name=doctor_pkg,
+                admob_publisher_id=doctor_admob_pub,
+                granted_scopes=granted_scopes,
+                urlopen_fn=http_fn,
+            )
+            blocking = [
+                r
+                for r in probe_results
+                if r["status"] in {"API_DISABLED", "PERMISSION_DENIED", "MISSING_SCOPE", "ERROR"}
+            ]
+            uninit = [r for r in probe_results if r["status"] == "NOT_INITIALIZED"]
+            if blocking:
+                detail = "; ".join(f"{r['api']}={r['status']}" for r in blocking)
+                fix_lines = [f"{r['api']}: {r['fix']}" for r in blocking]
+                add(
+                    "Google APIs & OAuth Permissions",
+                    "FAIL",
+                    detail,
+                    " | ".join(fix_lines),
+                )
+            elif uninit:
+                detail = "; ".join(f"{r['api']}={r['status']}" for r in uninit)
+                fix_lines = [f"{r['api']}: {r['fix']}" for r in uninit]
+                add(
+                    "Google APIs & OAuth Permissions",
+                    "WARN",
+                    detail,
+                    " | ".join(fix_lines),
+                )
+            else:
+                add(
+                    "Google APIs & OAuth Permissions",
+                    "PASS",
+                    f"All {len(probe_results)} probed Google Cloud APIs enabled and authorized.",
+                )
+        except Exception as exc:
+            add(
+                "Google APIs & OAuth Permissions",
+                "FAIL",
+                f"Token refresh or API probe failed: {exc}",
+                f"Check Audience Test users (https://console.cloud.google.com/auth/audience{proj_qs}) "
+                f"and re-run: python3 {os.path.join(SCRIPT_DIR, 'google_oauth_setup.py')} --client-json \"{oauth_path}\" --profile all --write-web-env",
+            )
+    elif not refresh_tok and not sa_raw:
+        add(
+            "Google APIs & OAuth Permissions",
+            "WARN",
+            f"Before running google_oauth_setup.py, ensure {doctor_email} is added under OAuth Test users and required APIs are enabled (prevents Error 403: access_denied).",
+            f"1) Add Test user: https://console.cloud.google.com/auth/audience{proj_qs}  "
+            f"2) Enable APIs: python3 {os.path.join(SCRIPT_DIR, 'setup_wizard.py')} enable-apis --project-id {doctor_project_id or '<project-id>'}  "
+            f"3) Data Access scopes: https://console.cloud.google.com/auth/scopes{proj_qs}",
+        )
+
     fail_count = sum(1 for c in checks if c["status"] == "FAIL")
     warn_count = sum(1 for c in checks if c["status"] == "WARN")
     return {
@@ -748,6 +833,78 @@ def init_metadata(
                 handle.write(content)
             created.append(path)
 
+    # Auto-populate Play Store icon.png (512x512) and featureGraphic.png (1024x500)
+    icon_out = os.path.join(images_dir, "icon.png")
+    icon_src = ""
+    if not os.path.exists(icon_out):
+        for rel in (
+            os.path.join("web", "icons", "Icon-512.png"),
+            os.path.join("assets", "sudoku_icon_1024x1024.png"),
+            os.path.join("assets", "app_icon.png"),
+            os.path.join("assets", "icon.png"),
+            os.path.join("assets", "images", "icon.png"),
+        ):
+            cand = os.path.join(root, rel)
+            if os.path.isfile(cand):
+                icon_src = cand
+                break
+        if icon_src:
+            try:
+                from PIL import Image  # type: ignore[import-not-found]
+
+                with Image.open(icon_src) as im:
+                    im = im.convert("RGBA")
+                    bbox = im.getbbox()
+                    if bbox:
+                        im = im.crop(bbox)
+                    side = max(im.width, im.height)
+                    bg = im.getpixel((min(2, im.width - 1), min(2, im.height - 1)))[:3]
+                    sq = Image.new("RGB", (side, side), bg)
+                    sq.paste(im, ((side - im.width) // 2, (side - im.height) // 2), im)
+                    sq.resize((512, 512), Image.Resampling.LANCZOS).save(icon_out, format="PNG")
+            except Exception:
+                shutil.copy2(icon_src, icon_out)
+            created.append(icon_out)
+
+    feature_out = os.path.join(images_dir, "featureGraphic.png")
+    if not os.path.exists(feature_out):
+        try:
+            from PIL import Image, ImageDraw, ImageFont  # type: ignore[import-not-found]
+
+            w, h = 1024, 500
+            canvas = Image.new("RGB", (w, h), (16, 29, 46))
+            draw = ImageDraw.Draw(canvas)
+            for y in range(h):
+                t = y / (h - 1)
+                r = int(16 + (34 - 16) * t)
+                g = int(29 + (62 - 29) * t)
+                b = int(46 + (96 - 46) * t)
+                draw.line([(0, y), (w, y)], fill=(r, g, b))
+            if os.path.isfile(icon_out):
+                with Image.open(icon_out) as icon_im:
+                    icon_sq = icon_im.convert("RGB").resize((240, 240), Image.Resampling.LANCZOS)
+                    canvas.paste(icon_sq, (84, (h - 240) // 2))
+            font_path = ""
+            for cand_font in (
+                os.path.join(root, "assets", "Permanent_Marker", "PermanentMarker-Regular.ttf"),
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            ):
+                if os.path.isfile(cand_font):
+                    font_path = cand_font
+                    break
+            title_font = ImageFont.truetype(font_path, 68) if font_path else ImageFont.load_default()
+            sub_font = (
+                ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 28)
+                if os.path.isfile("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")
+                else ImageFont.load_default()
+            )
+            draw.text((370, 175), title, fill=(255, 255, 255), font=title_font)
+            draw.text((370, 268), short_desc[:54], fill=(190, 214, 240), font=sub_font)
+            canvas.save(feature_out, format="PNG")
+            created.append(feature_out)
+        except Exception:
+            pass
+
     return {"metadataDir": metadata_dir, "locale": locale, "created": created}
 
 
@@ -756,23 +913,33 @@ def build_enable_apis_plan(project_id: str) -> dict[str, Any]:
     gcloud_cmd = "gcloud services enable " + " ".join(REQUIRED_GCP_APIS)
     if project_id:
         gcloud_cmd += f" --project={project_id}"
+    api_links = {
+        api: google_oauth_setup.api_enable_url(api, project_id)
+        for api in REQUIRED_GCP_APIS
+    }
     return {
         "projectId": project_id,
         "apis": list(REQUIRED_GCP_APIS),
+        "apiLinks": api_links,
         "gcloudCommand": gcloud_cmd,
         "links": {
             "enable_apis": f"https://console.cloud.google.com/apis/library{suffix}",
             "oauth_clients": f"https://console.cloud.google.com/auth/clients{suffix}",
             "oauth_audience": f"https://console.cloud.google.com/auth/audience{suffix}",
+            "oauth_scopes": f"https://console.cloud.google.com/auth/scopes{suffix}",
             "play_console": "https://play.google.com/console/developers",
         },
     }
 
 
 def _print_enable_apis(plan: dict[str, Any]) -> None:
-    print("\n[setup-wizard] Required Google Cloud APIs:")
+    print("\n[setup-wizard] Required Google Cloud APIs (1-click enable links):")
+    api_links = plan.get("apiLinks") or {}
     for api in plan["apis"]:
+        link = api_links.get(api, "")
         print(f"  - {api}")
+        if link:
+            print(f"      {link}")
     print("\n[setup-wizard] Enable via gcloud CLI:")
     print(f"  {plan['gcloudCommand']}")
     print("\n[setup-wizard] Console Links:")
@@ -780,7 +947,9 @@ def _print_enable_apis(plan: dict[str, Any]) -> None:
     print(f"  2. OAuth Clients      : {plan['links']['oauth_clients']}")
     print("     (Create Application type: 'Desktop app' and download JSON immediately so client_secret is included!)")
     print(f"  3. OAuth Test Users   : {plan['links']['oauth_audience']}")
-    print(f"  4. Play Console       : {plan['links']['play_console']} (upload the very first .aab once manually)")
+    print("     (Add your Google email under 'Test users' while in Testing mode to prevent Error 403: access_denied!)")
+    print(f"  4. OAuth Data Access  : {plan['links']['oauth_scopes']}")
+    print(f"  5. Play Console       : {plan['links']['play_console']} (upload the very first .aab once manually)")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -794,6 +963,7 @@ def main(argv: list[str] | None = None) -> int:
     p_doc.add_argument("--project-dir", default=".")
     p_doc.add_argument("--framework", default="auto")
     p_doc.add_argument("--env-file", default=default_env)
+    p_doc.add_argument("--no-probe-apis", action="store_true", help="Skip live Google Cloud API probes.")
     p_doc.add_argument("--json", action="store_true")
 
     p_env = sub.add_parser("init-env", help="Create/populate empty keys in deploy/android/.env.")
@@ -843,6 +1013,7 @@ def main(argv: list[str] | None = None) -> int:
                 project_root=args.project_dir,
                 framework_override=args.framework,
                 env_file=args.env_file,
+                probe_apis=not args.no_probe_apis,
             )
             if args.json:
                 print(json.dumps(report, indent=2))

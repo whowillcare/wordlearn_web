@@ -60,6 +60,156 @@ SCOPE_PROFILES: dict[str, list[str]] = {
     "firebase": [SCOPE_FIRESTORE, SCOPE_FIREBASE, SCOPE_IDENTITYTOOLKIT],
 }
 
+SCOPE_REQUIREMENTS: dict[str, dict[str, str]] = {
+    SCOPE_PLAY: {
+        "label": "Google Play Releases & IAP/VIP SKUs",
+        "api": "androidpublisher.googleapis.com",
+        "console_name": "Google Play Android Developer API",
+        "account_hint": "Play Console -> Users and permissions -> grant release & store access for this app.",
+    },
+    SCOPE_ADMOB: {
+        "label": "Google AdMob (Android/iOS Ad Units)",
+        "api": "admob.googleapis.com",
+        "console_name": "AdMob API",
+        "account_hint": "Authorize with a Google account that has access to your AdMob publisher account.",
+    },
+    SCOPE_ADSENSE: {
+        "label": "Google AdSense (Web Ad Units)",
+        "api": "adsense.googleapis.com",
+        "console_name": "AdSense Management API",
+        "account_hint": "Authorize with a Google account that has access to your AdSense account.",
+    },
+    SCOPE_FIRESTORE: {
+        "label": "Cloud Firestore (VIP Entitlements)",
+        "api": "firestore.googleapis.com",
+        "console_name": "Cloud Firestore API",
+        "account_hint": "Ensure the Google account has Firestore IAM access (Editor/Owner) in this GCP project.",
+    },
+    SCOPE_FIREBASE: {
+        "label": "Firebase Management",
+        "api": "firebase.googleapis.com",
+        "console_name": "Firebase Management API",
+        "account_hint": "Ensure the Google account is a Firebase project Owner/Editor.",
+    },
+    SCOPE_IDENTITYTOOLKIT: {
+        "label": "Firebase Auth (Authorized Domains)",
+        "api": "identitytoolkit.googleapis.com",
+        "console_name": "Identity Toolkit API",
+        "account_hint": "Enable Firebase Authentication in Firebase Console if using Auth domain sync.",
+    },
+}
+
+
+def api_enable_url(api: str, project_id: str = "") -> str:
+    """Return direct Google Cloud Console Library link to enable an API."""
+    base = f"https://console.cloud.google.com/apis/library/{urllib.parse.quote(api, safe='.')}"
+    if project_id.strip():
+        return f"{base}?project={urllib.parse.quote(project_id.strip())}"
+    return base
+
+
+def _console_project_ref(client_cfg: dict[str, Any] | None, project_id: str = "") -> str:
+    if project_id.strip():
+        return project_id.strip()
+    if isinstance(client_cfg, dict):
+        if str(client_cfg.get("project_id") or "").strip():
+            return str(client_cfg["project_id"]).strip()
+        cid = str(client_cfg.get("client_id") or "").strip()
+        prefix = cid.split("-", 1)[0]
+        if prefix.isdigit():
+            return prefix
+    return ""
+
+
+def print_oauth_prerequisites(
+    client_cfg: dict[str, Any] | None,
+    scopes: list[str],
+    *,
+    project_id: str = "",
+    contact_email: str = "",
+    profile: str = "all",
+    stream: Any = None,
+) -> None:
+    """Print pre-consent Google Cloud Console checklist so users avoid Error 403: access_denied."""
+    out = stream if stream is not None else sys.stdout
+    proj = _console_project_ref(client_cfg, project_id)
+    proj_qs = f"?project={urllib.parse.quote(proj)}" if proj else ""
+    email_hint = contact_email.strip() or "your Google account email"
+    apis: list[str] = []
+
+    print(
+        f"\n[google_oauth_setup] Permissions & Setup Checklist (profile={profile}):",
+        file=out,
+    )
+    print(
+        f"  1. Add {email_hint} to OAuth Audience -> Test users (prevents Error 403: access_denied\n"
+        f"     while the app is in Testing mode):\n"
+        f"       https://console.cloud.google.com/auth/audience{proj_qs}",
+        file=out,
+    )
+    print(
+        f"  2. Enable required Google Cloud APIs for profile '{profile}':",
+        file=out,
+    )
+    for scope in scopes:
+        req = SCOPE_REQUIREMENTS.get(scope)
+        if not req:
+            print(f"       - {scope}", file=out)
+            continue
+        api = req["api"]
+        if api not in apis:
+            apis.append(api)
+        print(f"       - {req['console_name']} ({api})", file=out)
+        print(f"         Enable: {api_enable_url(api, proj)}", file=out)
+    if apis:
+        gcloud_cmd = "gcloud services enable " + " ".join(apis)
+        if proj:
+            gcloud_cmd += f" --project={proj}"
+        print(f"     Or via gcloud CLI: {gcloud_cmd}", file=out)
+    print(
+        f"  3. Review sensitive OAuth scopes under Data Access (if Google blocks consent):\n"
+        f"       https://console.cloud.google.com/auth/scopes{proj_qs}",
+        file=out,
+    )
+
+
+def print_access_denied_help(
+    client_cfg: dict[str, Any] | None,
+    scopes: list[str],
+    *,
+    project_id: str = "",
+    contact_email: str = "",
+    profile: str = "all",
+    error_reason: str = "",
+    stream: Any = None,
+) -> None:
+    """Print targeted troubleshooting when OAuth fails, times out, or is cancelled."""
+    out = stream if stream is not None else sys.stderr
+    reason_line = f" ({error_reason})" if error_reason else ""
+    print(
+        f"\n[google_oauth_setup] OAuth authorization did not complete{reason_line}.",
+        file=out,
+    )
+    print(
+        "  If Google showed 'Error 403: access_denied' (or another consent block),\n"
+        "  Google does NOT redirect back to the terminal. Fix it with the steps below:",
+        file=out,
+    )
+    print_oauth_prerequisites(
+        client_cfg,
+        scopes,
+        project_id=project_id,
+        contact_email=contact_email,
+        profile=profile,
+        stream=out,
+    )
+    print(
+        "  Tip: If you don't need every service yet, retry with a narrower profile\n"
+        "       (e.g. --profile play, --profile android, or --profile web).\n"
+        "  Tip: After authorizing, run with --check-apis to verify every API is enabled.",
+        file=out,
+    )
+
 
 def load_oauth_client_json(path: str, *, secret_override: str = "") -> dict[str, Any]:
     """Parse a Google Cloud OAuth 2.0 Client ID JSON (Desktop 'installed' or 'web')."""
@@ -274,6 +424,381 @@ def exchange_code_for_tokens(
     if not str(data.get("access_token") or "").strip():
         raise RuntimeError(f"Token response missing access_token: {data}")
     return data
+
+
+def exchange_refresh_token(
+    client_cfg: dict[str, str],
+    refresh_token: str,
+    *,
+    urlopen_fn: Callable[..., Any] = urllib.request.urlopen,
+) -> dict[str, Any]:
+    """Exchange a saved OAuth refresh_token for a fresh access_token."""
+    if not refresh_token.strip():
+        raise ValueError("OAuth refresh_token is empty.")
+    payload = urllib.parse.urlencode(
+        {
+            "refresh_token": refresh_token.strip(),
+            "client_id": client_cfg["client_id"],
+            "client_secret": client_cfg["client_secret"],
+            "grant_type": "refresh_token",
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        client_cfg["token_uri"],
+        data=payload,
+        headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
+        method="POST",
+    )
+    try:
+        with urlopen_fn(req, timeout=20) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace").strip()
+        raise RuntimeError(
+            f"OAuth refresh token exchange failed HTTP {exc.code}: {err_body}"
+        ) from exc
+
+    if not str(data.get("access_token") or "").strip():
+        raise RuntimeError(f"Token refresh response missing access_token: {data}")
+    return data
+
+
+def _extract_google_api_error(err_body: str) -> tuple[str, str, str]:
+    """Return (message, reason, status) parsed from a Google JSON error payload."""
+    message = err_body.strip()
+    reason = ""
+    status = ""
+    try:
+        parsed = json.loads(err_body)
+        err = parsed.get("error") if isinstance(parsed, dict) else None
+        if isinstance(err, dict):
+            message = str(err.get("message") or message).strip()
+            status = str(err.get("status") or "").strip()
+            details = err.get("details")
+            if isinstance(details, list):
+                for item in details:
+                    if isinstance(item, dict) and item.get("reason"):
+                        reason = str(item["reason"]).strip()
+                        break
+            if not reason:
+                errors = err.get("errors")
+                if isinstance(errors, list) and errors and isinstance(errors[0], dict):
+                    reason = str(errors[0].get("reason") or "").strip()
+    except Exception:
+        pass
+    return message, reason, status
+
+
+def _is_api_disabled(message: str, reason: str, err_body: str) -> bool:
+    hay = f"{message} {reason} {err_body}".lower()
+    return (
+        "service_disabled" in hay
+        or "accessnotconfigured" in hay
+        or "has not been used in project" in hay
+        or "api is disabled" in hay
+        or "is not enabled" in hay
+    )
+
+
+def normalize_admob_publisher_id(raw_pub_id: str, app_id: str = "") -> str:
+    """Normalize an AdMob publisher ID from pub-..., ca-app-pub-...~..., ca-pub-..., or digits."""
+    cleaned = (raw_pub_id or "").strip()
+    if not cleaned and "~" in (app_id or ""):
+        cleaned = app_id.split("~", 1)[0].strip()
+    if not cleaned:
+        return ""
+    if cleaned.startswith("ca-app-pub-"):
+        return f"pub-{cleaned[len('ca-app-pub-'):]}"
+    if cleaned.startswith("ca-pub-"):
+        return cleaned[len("ca-") :]
+    if cleaned.startswith("pub-"):
+        return cleaned
+    if cleaned.isdigit():
+        return f"pub-{cleaned}"
+    return cleaned
+
+
+def probe_api_access(
+    access_token: str,
+    *,
+    scopes: list[str],
+    project_id: str = "",
+    package_name: str = "",
+    admob_publisher_id: str = "",
+    granted_scopes: list[str] | None = None,
+    urlopen_fn: Callable[..., Any] = urllib.request.urlopen,
+) -> list[dict[str, str]]:
+    """Run lightweight read-only probes to verify each API is enabled and authorized."""
+    granted_set = set(granted_scopes) if granted_scopes is not None else None
+    results: list[dict[str, str]] = []
+    headers = {
+        "Authorization": f"Bearer {access_token}",
+        "Accept": "application/json",
+    }
+
+    for scope in scopes:
+        req_meta = SCOPE_REQUIREMENTS.get(scope)
+        if not req_meta:
+            continue
+        api = req_meta["api"]
+        label = req_meta["label"]
+        enable_url = api_enable_url(api, project_id)
+
+        if granted_set is not None and scope not in granted_set:
+            results.append(
+                {
+                    "scope": scope,
+                    "api": api,
+                    "label": label,
+                    "status": "MISSING_SCOPE",
+                    "detail": f"Token is missing OAuth scope '{scope}'.",
+                    "fix": f"Re-run google_oauth_setup.py with --profile all (or a profile granting {scope}).",
+                    "enableUrl": enable_url,
+                }
+            )
+            continue
+
+        probe_url = ""
+        if scope == SCOPE_PLAY:
+            if not package_name.strip():
+                results.append(
+                    {
+                        "scope": scope,
+                        "api": api,
+                        "label": label,
+                        "status": "SKIPPED",
+                        "detail": "PLAY_PACKAGE_NAME not set; skipped Play API probe.",
+                        "fix": f"Enable {req_meta['console_name']}: {enable_url}",
+                        "enableUrl": enable_url,
+                    }
+                )
+                continue
+            probe_url = (
+                "https://androidpublisher.googleapis.com/androidpublisher/v3/applications/"
+                f"{urllib.parse.quote(package_name.strip(), safe='')}/edits/0"
+            )
+        elif scope == SCOPE_ADMOB:
+            norm_pub = normalize_admob_publisher_id(admob_publisher_id)
+            if not norm_pub:
+                results.append(
+                    {
+                        "scope": scope,
+                        "api": api,
+                        "label": label,
+                        "status": "SKIPPED",
+                        "detail": "Set ADMOB_PUBLISHER_ID or ADMOB_ANDROID_APP_ID to probe AdMob adUnits.",
+                        "fix": f"Enable {req_meta['console_name']}: {enable_url}",
+                        "enableUrl": enable_url,
+                    }
+                )
+                continue
+            probe_url = (
+                f"https://admob.googleapis.com/v1beta/accounts/"
+                f"{urllib.parse.quote(norm_pub, safe='')}/adUnits?pageSize=1"
+            )
+        elif scope == SCOPE_ADSENSE:
+            probe_url = "https://adsense.googleapis.com/v2/accounts"
+        elif scope == SCOPE_FIRESTORE:
+            if not project_id.strip():
+                results.append(
+                    {
+                        "scope": scope,
+                        "api": api,
+                        "label": label,
+                        "status": "SKIPPED",
+                        "detail": "Firebase/GCP project ID not set; skipped Firestore probe.",
+                        "fix": f"Enable {req_meta['console_name']}: {enable_url}",
+                        "enableUrl": enable_url,
+                    }
+                )
+                continue
+            probe_url = (
+                f"https://firestore.googleapis.com/v1/projects/"
+                f"{urllib.parse.quote(project_id.strip(), safe='')}/databases"
+            )
+        elif scope == SCOPE_FIREBASE:
+            if not project_id.strip():
+                results.append(
+                    {
+                        "scope": scope,
+                        "api": api,
+                        "label": label,
+                        "status": "SKIPPED",
+                        "detail": "Firebase/GCP project ID not set; skipped Firebase Management probe.",
+                        "fix": f"Enable {req_meta['console_name']}: {enable_url}",
+                        "enableUrl": enable_url,
+                    }
+                )
+                continue
+            probe_url = (
+                f"https://firebase.googleapis.com/v1beta1/projects/"
+                f"{urllib.parse.quote(project_id.strip(), safe='')}"
+            )
+        elif scope == SCOPE_IDENTITYTOOLKIT:
+            if not project_id.strip():
+                results.append(
+                    {
+                        "scope": scope,
+                        "api": api,
+                        "label": label,
+                        "status": "SKIPPED",
+                        "detail": "Firebase/GCP project ID not set; skipped Identity Toolkit probe.",
+                        "fix": f"Enable {req_meta['console_name']}: {enable_url}",
+                        "enableUrl": enable_url,
+                    }
+                )
+                continue
+            probe_url = (
+                f"https://identitytoolkit.googleapis.com/admin/v2/projects/"
+                f"{urllib.parse.quote(project_id.strip(), safe='')}/config"
+            )
+
+        req = urllib.request.Request(probe_url, headers=headers, method="GET")
+        try:
+            with urlopen_fn(req, timeout=15) as resp:
+                resp.read()
+            results.append(
+                {
+                    "scope": scope,
+                    "api": api,
+                    "label": label,
+                    "status": "OK",
+                    "detail": f"{req_meta['console_name']} enabled and accessible.",
+                    "fix": "",
+                    "enableUrl": enable_url,
+                }
+            )
+        except urllib.error.HTTPError as exc:
+            err_body = ""
+            try:
+                err_body = exc.read().decode("utf-8", errors="replace").strip()
+            except Exception:
+                err_body = ""
+            message, reason, status_str = _extract_google_api_error(err_body)
+            lower_all = f"{message} {reason} {status_str}".lower()
+
+            if exc.code == 403 and _is_api_disabled(message, reason, err_body):
+                results.append(
+                    {
+                        "scope": scope,
+                        "api": api,
+                        "label": label,
+                        "status": "API_DISABLED",
+                        "detail": f"{req_meta['console_name']} is disabled on this GCP project.",
+                        "fix": f"Enable {api}: {enable_url}",
+                        "enableUrl": enable_url,
+                    }
+                )
+            elif exc.code == 404 and scope == SCOPE_PLAY:
+                if "applicationnotfound" in lower_all or "package not found" in lower_all:
+                    results.append(
+                        {
+                            "scope": scope,
+                            "api": api,
+                            "label": label,
+                            "status": "NOT_INITIALIZED",
+                            "detail": f"API enabled, but package '{package_name}' is not initialized in Play Console yet.",
+                            "fix": "Upload the first signed .aab manually once in Play Console.",
+                            "enableUrl": enable_url,
+                        }
+                    )
+                else:
+                    results.append(
+                        {
+                            "scope": scope,
+                            "api": api,
+                            "label": label,
+                            "status": "OK",
+                            "detail": f"{req_meta['console_name']} enabled and accessible.",
+                            "fix": "",
+                            "enableUrl": enable_url,
+                        }
+                    )
+            elif exc.code == 404 and scope == SCOPE_IDENTITYTOOLKIT and "configuration_not_found" in lower_all:
+                results.append(
+                    {
+                        "scope": scope,
+                        "api": api,
+                        "label": label,
+                        "status": "NOT_INITIALIZED",
+                        "detail": "API enabled, but Firebase Authentication is not initialized yet.",
+                        "fix": req_meta["account_hint"],
+                        "enableUrl": enable_url,
+                    }
+                )
+            elif exc.code == 404 and scope in {SCOPE_ADMOB, SCOPE_ADSENSE}:
+                results.append(
+                    {
+                        "scope": scope,
+                        "api": api,
+                        "label": label,
+                        "status": "NOT_INITIALIZED",
+                        "detail": f"API enabled, but no account found ({message or 'HTTP 404'}).",
+                        "fix": req_meta["account_hint"],
+                        "enableUrl": enable_url,
+                    }
+                )
+            elif exc.code in {401, 403}:
+                results.append(
+                    {
+                        "scope": scope,
+                        "api": api,
+                        "label": label,
+                        "status": "PERMISSION_DENIED",
+                        "detail": message or f"HTTP {exc.code} access denied.",
+                        "fix": f"{req_meta['account_hint']} (API Library: {enable_url})",
+                        "enableUrl": enable_url,
+                    }
+                )
+            else:
+                results.append(
+                    {
+                        "scope": scope,
+                        "api": api,
+                        "label": label,
+                        "status": "ERROR",
+                        "detail": f"HTTP {exc.code}: {message or exc.reason}",
+                        "fix": f"Check {req_meta['console_name']}: {enable_url}",
+                        "enableUrl": enable_url,
+                    }
+                )
+        except Exception as exc:
+            results.append(
+                {
+                    "scope": scope,
+                    "api": api,
+                    "label": label,
+                    "status": "ERROR",
+                    "detail": str(exc),
+                    "fix": f"Check network or retry --check-apis ({enable_url}).",
+                    "enableUrl": enable_url,
+                }
+            )
+
+    return results
+
+
+def print_api_probe_report(
+    results: list[dict[str, str]],
+    *,
+    project_id: str = "",
+    stream: Any = None,
+) -> None:
+    out = stream if stream is not None else sys.stdout
+    print("\n[google_oauth_setup] Live API & Permission Check:", file=out)
+    disabled_apis: list[str] = []
+    for item in results:
+        status = item["status"]
+        print(f"  [{status:17}] {item['label']} ({item['api']}): {item['detail']}", file=out)
+        if item.get("fix") and status != "OK":
+            print(f"                      Fix: {item['fix']}", file=out)
+        if status == "API_DISABLED" and item["api"] not in disabled_apis:
+            disabled_apis.append(item["api"])
+    if disabled_apis:
+        cmd = "gcloud services enable " + " ".join(disabled_apis)
+        if project_id.strip():
+            cmd += f" --project={project_id.strip()}"
+        print(f"\n[google_oauth_setup] Enable all disabled APIs via gcloud:\n  {cmd}", file=out)
 
 
 def verify_token_scopes(
@@ -661,6 +1186,9 @@ def _run_loopback_flow(
     port: int = 0,
     no_browser: bool = False,
     timeout_seconds: int = 180,
+    project_id: str = "",
+    contact_email: str = "",
+    profile: str = "all",
 ) -> tuple[str, str, str]:
     """Open local loopback listener, launch browser consent, return (code, redirect_uri, state)."""
     verifier, challenge = generate_pkce_pair()
@@ -712,6 +1240,13 @@ def _run_loopback_flow(
     serve_thread = threading.Thread(target=server.serve_forever, daemon=True)
     serve_thread.start()
     try:
+        print_oauth_prerequisites(
+            client_cfg,
+            scopes,
+            project_id=project_id,
+            contact_email=contact_email,
+            profile=profile,
+        )
         if client_cfg.get("client_kind") == "web":
             print(
                 "\n[google_oauth_setup] Using a Web application OAuth client — make sure this exact URL\n"
@@ -720,6 +1255,10 @@ def _run_loopback_flow(
             )
         print("\n[google_oauth_setup] Open this URL to authorize Google Play, AdMob, AdSense & Firebase:\n")
         print(f"  {auth_url}\n")
+        print(
+            "[google_oauth_setup] Waiting for browser callback (press Ctrl+C if Google shows "
+            "'Error 403: access_denied')...\n"
+        )
         if not no_browser:
             webbrowser.open(auth_url)
 
@@ -831,6 +1370,16 @@ def main(argv: list[str] | None = None) -> int:
         default="",
         help="Path to target Flutter project root (default: auto-discover)",
     )
+    parser.add_argument(
+        "--check-apis",
+        action="store_true",
+        help="Verify saved OAuth refresh token scopes and probe required Google Cloud APIs without re-authorizing",
+    )
+    parser.add_argument(
+        "--skip-api-check",
+        action="store_true",
+        help="Skip live API probe after OAuth authorization",
+    )
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
 
@@ -838,6 +1387,19 @@ def main(argv: list[str] | None = None) -> int:
         project_root = os.path.abspath(os.path.expanduser(args.project_dir.strip()))
 
     fb_info = detect_firebase_setup(project_root)
+    android_env_values = _read_env_file_simple(args.android_env)
+    contact_email_hint = (
+        args.support_email.strip()
+        or android_env_values.get("PLAY_CONTACT_EMAIL", "").strip()
+        or android_env_values.get("SUPPORT_EMAIL", "").strip()
+    )
+    package_name_hint = android_env_values.get("PLAY_PACKAGE_NAME", "").strip()
+    admob_pub_hint = normalize_admob_publisher_id(
+        os.environ.get("ADMOB_PUBLISHER_ID", "").strip()
+        or android_env_values.get("ADMOB_PUBLISHER_ID", "").strip(),
+        os.environ.get("ADMOB_ANDROID_APP_ID", "").strip()
+        or android_env_values.get("ADMOB_ANDROID_APP_ID", "").strip(),
+    )
 
     client_secret_override = (
         args.client_secret.strip() or os.environ.get("GOOGLE_OAUTH_CLIENT_SECRET", "").strip()
@@ -876,7 +1438,76 @@ def main(argv: list[str] | None = None) -> int:
             deploy_firestore_rules(project_root, fb_info["projectId"])
         return 0
 
-    client_json_path = args.client_json.strip() or os.environ.get("GOOGLE_OAUTH_CLIENT_JSON", "").strip()
+    if args.check_apis:
+        check_json_path = (
+            args.client_json.strip()
+            or os.environ.get("GOOGLE_OAUTH_CLIENT_JSON", "").strip()
+            or android_env_values.get("GOOGLE_OAUTH_CLIENT_JSON", "").strip()
+        )
+        refresh_token = (
+            os.environ.get("GOOGLE_OAUTH_REFRESH_TOKEN", "").strip()
+            or android_env_values.get("GOOGLE_OAUTH_REFRESH_TOKEN", "").strip()
+        )
+        if not check_json_path:
+            print(
+                "[google_oauth_setup] ERROR: Pass --client-json or set GOOGLE_OAUTH_CLIENT_JSON in deploy/android/.env.",
+                file=sys.stderr,
+            )
+            return 1
+        try:
+            client_cfg = load_oauth_client_json(
+                os.path.expanduser(check_json_path),
+                secret_override=client_secret_override,
+            )
+            scopes = resolve_scopes(args.profile, args.extra_scope)
+            proj_ref = _console_project_ref(
+                client_cfg,
+                fb_info["projectId"] or android_env_values.get("FIREBASE_PROJECT_ID", ""),
+            )
+            if not refresh_token:
+                print_oauth_prerequisites(
+                    client_cfg,
+                    scopes,
+                    project_id=proj_ref,
+                    contact_email=contact_email_hint,
+                    profile=args.profile,
+                )
+                print(
+                    "\n[google_oauth_setup] GOOGLE_OAUTH_REFRESH_TOKEN is not set yet. "
+                    "Complete setup above, then run google_oauth_setup.py without --check-apis.",
+                    file=sys.stderr,
+                )
+                return 1
+            tokens = exchange_refresh_token(client_cfg, refresh_token)
+            try:
+                granted = verify_token_scopes(str(tokens["access_token"]))
+            except Exception:
+                granted = str(tokens.get("scope") or "").split()
+            _format_capability_report(granted, fb_info)
+            results = probe_api_access(
+                str(tokens["access_token"]),
+                scopes=scopes,
+                project_id=proj_ref,
+                package_name=package_name_hint,
+                admob_publisher_id=admob_pub_hint,
+                granted_scopes=granted,
+            )
+            print_api_probe_report(results, project_id=proj_ref)
+            blocking = [
+                r
+                for r in results
+                if r["status"] in {"API_DISABLED", "PERMISSION_DENIED", "MISSING_SCOPE", "ERROR"}
+            ]
+            return 1 if blocking else 0
+        except Exception as exc:
+            print(f"[google_oauth_setup] ERROR: {exc}", file=sys.stderr)
+            return 1
+
+    client_json_path = (
+        args.client_json.strip()
+        or os.environ.get("GOOGLE_OAUTH_CLIENT_JSON", "").strip()
+        or android_env_values.get("GOOGLE_OAUTH_CLIENT_JSON", "").strip()
+    )
     if not client_json_path:
         print(
             "[google_oauth_setup] ERROR: Pass --client-json <path/to/client_secret.json> "
@@ -893,6 +1524,11 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:
         print(f"[google_oauth_setup] ERROR: {exc}", file=sys.stderr)
         return 1
+
+    proj_ref = _console_project_ref(
+        client_cfg,
+        fb_info["projectId"] or android_env_values.get("FIREBASE_PROJECT_ID", ""),
+    )
 
     if args.dry_run:
         verifier, challenge = generate_pkce_pair()
@@ -913,6 +1549,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"  Profile       : {args.profile}")
         print(f"  Scopes        : {', '.join(scopes)}")
         print(f"  Auth URL      : {preview_url}")
+        print_oauth_prerequisites(
+            client_cfg,
+            scopes,
+            project_id=proj_ref,
+            contact_email=contact_email_hint,
+            profile=args.profile,
+        )
         _format_capability_report(scopes, fb_info)
         branding_info = collect_branding_info(
             project_root,
@@ -926,6 +1569,13 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if args.manual_code:
+            print_oauth_prerequisites(
+                client_cfg,
+                scopes,
+                project_id=proj_ref,
+                contact_email=contact_email_hint,
+                profile=args.profile,
+            )
             verifier, challenge = generate_pkce_pair()
             state = secrets.token_urlsafe(24)
             redirect_uri = "http://127.0.0.1"
@@ -946,6 +1596,9 @@ def main(argv: list[str] | None = None) -> int:
                 scopes=scopes,
                 port=args.port,
                 no_browser=args.no_browser,
+                project_id=proj_ref,
+                contact_email=contact_email_hint,
+                profile=args.profile,
             )
 
         tokens = exchange_code_for_tokens(
@@ -971,6 +1624,17 @@ def main(argv: list[str] | None = None) -> int:
             fb_info = detect_firebase_setup(project_root)
 
         _format_capability_report(granted, fb_info)
+
+        if not args.skip_api_check:
+            results = probe_api_access(
+                str(tokens["access_token"]),
+                scopes=scopes,
+                project_id=proj_ref,
+                package_name=package_name_hint,
+                admob_publisher_id=admob_pub_hint,
+                granted_scopes=granted,
+            )
+            print_api_probe_report(results, project_id=proj_ref)
 
         if not args.no_write_env:
             abs_client_json = os.path.abspath(client_json_path)
@@ -1013,8 +1677,48 @@ def main(argv: list[str] | None = None) -> int:
         _print_branding_guide(branding_info)
 
         return 0
+    except KeyboardInterrupt:
+        print_access_denied_help(
+            client_cfg,
+            scopes,
+            project_id=proj_ref,
+            contact_email=contact_email_hint,
+            profile=args.profile,
+            error_reason="cancelled with Ctrl+C while waiting for Google OAuth callback",
+        )
+        return 1
+    except TimeoutError as exc:
+        print_access_denied_help(
+            client_cfg,
+            scopes,
+            project_id=proj_ref,
+            contact_email=contact_email_hint,
+            profile=args.profile,
+            error_reason=str(exc),
+        )
+        return 1
     except Exception as exc:
-        print(f"[google_oauth_setup] ERROR: {exc}", file=sys.stderr)
+        err_text = str(exc)
+        if any(
+            marker in err_text.lower()
+            for marker in (
+                "access_denied",
+                "org_internal",
+                "invalid_scope",
+                "redirect_uri_mismatch",
+                "unauthorized_client",
+            )
+        ):
+            print_access_denied_help(
+                client_cfg,
+                scopes,
+                project_id=proj_ref,
+                contact_email=contact_email_hint,
+                profile=args.profile,
+                error_reason=err_text,
+            )
+        else:
+            print(f"[google_oauth_setup] ERROR: {err_text}", file=sys.stderr)
         return 1
 
 

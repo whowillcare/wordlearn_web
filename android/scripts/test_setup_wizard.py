@@ -72,7 +72,10 @@ class SetupWizardTests(unittest.TestCase):
             self._make_rn_project(rn_root)
             meta_dir = os.path.join(rn_root, "store_metadata", "google_play")
             res = setup_wizard.init_metadata(project_root=rn_root, metadata_dir=meta_dir)
-            self.assertEqual(len(res["created"]), 4)
+            self.assertIn(os.path.join(meta_dir, "en-US", "title.txt"), res["created"])
+            self.assertIn(os.path.join(meta_dir, "en-US", "short_description.txt"), res["created"])
+            self.assertIn(os.path.join(meta_dir, "en-US", "full_description.txt"), res["created"])
+            self.assertIn(os.path.join(meta_dir, "products.json.example"), res["created"])
             self.assertEqual(
                 open(os.path.join(meta_dir, "en-US", "title.txt"), encoding="utf-8").read().strip(),
                 "rn-demo",
@@ -148,15 +151,120 @@ class SetupWizardTests(unittest.TestCase):
                     f'GOOGLE_OAUTH_CLIENT_JSON="{good_oauth}"\n'
                     'GOOGLE_OAUTH_REFRESH_TOKEN="1//refresh-ok"\n'
                 )
-            report_ok = setup_wizard.run_doctor(project_root=tmp, env_file=env_path)
+            report_ok = setup_wizard.run_doctor(
+                project_root=tmp, env_file=env_path, probe_apis=False
+            )
             self.assertTrue(report_ok["ready"], msg=json.dumps(report_ok["checks"], indent=2))
             self.assertEqual(report_ok["failCount"], 0)
+
+    def test_doctor_warns_pre_oauth_and_probes_live_apis(self) -> None:
+        if not shutil.which("keytool"):
+            self.skipTest("keytool not available on PATH")
+        import urllib.error
+        import io as _io
+
+        class _OkResp:
+            def __init__(self, payload: dict) -> None:
+                self._raw = json.dumps(payload).encode("utf-8")
+
+            def read(self) -> bytes:
+                return self._raw
+
+            def __enter__(self) -> _OkResp:
+                return self
+
+            def __exit__(self, *_a: object) -> None:
+                return None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            self._make_flutter_project(tmp)
+            setup_wizard.init_keystore(project_root=tmp)
+            env_path = os.path.join(tmp, ".env")
+            good_oauth = os.path.join(tmp, "good_client.json")
+            with open(good_oauth, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "installed": {
+                            "client_id": "111.apps.googleusercontent.com",
+                            "client_secret": "GOCSPX-valid",
+                            "project_id": "sudoku-39a24",
+                        }
+                    },
+                    f,
+                )
+            # Pre-OAuth check warns about Test users + API enablement before user hits Error 403
+            with open(env_path, "w", encoding="utf-8") as f:
+                f.write(
+                    'PLAY_PACKAGE_NAME="com.example.sample"\n'
+                    'PLAY_CONTACT_EMAIL="owner@example.com"\n'
+                    f'GOOGLE_OAUTH_CLIENT_JSON="{good_oauth}"\n'
+                )
+            pre = setup_wizard.run_doctor(project_root=tmp, env_file=env_path)
+            api_pre = next(c for c in pre["checks"] if c["name"] == "Google APIs & OAuth Permissions")
+            self.assertEqual(api_pre["status"], "WARN")
+            self.assertIn("access_denied", api_pre["detail"])
+            self.assertIn("auth/audience?project=sudoku-39a24", api_pre["fix"])
+            self.assertIn("auth/scopes?project=sudoku-39a24", api_pre["fix"])
+
+            # Post-OAuth live probe detects disabled API
+            with open(env_path, "a", encoding="utf-8") as f:
+                f.write(
+                    'GOOGLE_OAUTH_REFRESH_TOKEN="1//refresh-ok"\n'
+                    'ADMOB_ANDROID_APP_ID="ca-app-pub-8206163326690873~7929142390"\n'
+                )
+
+            def fake_urlopen_disabled(req, timeout=20):  # type: ignore[no-untyped-def]
+                url = req.full_url
+                if "oauth2.googleapis.com/tokeninfo" in url:
+                    return _OkResp({"scope": " ".join(setup_wizard.google_oauth_setup.resolve_scopes("all"))})
+                if "oauth2.googleapis.com/token" in url:
+                    return _OkResp({"access_token": "ya29.tok"})
+                if "admob.googleapis.com/v1beta/accounts/pub-8206163326690873/adUnits" in url:
+                    err = json.dumps({"error": {"code": 403, "message": "AdMob API has not been used in project sudoku-39a24", "details": [{"reason": "SERVICE_DISABLED"}]}}).encode("utf-8")
+                    raise urllib.error.HTTPError(url, 403, "Forbidden", {}, _io.BytesIO(err))
+                return _OkResp({})
+
+            post_fail = setup_wizard.run_doctor(
+                project_root=tmp,
+                env_file=env_path,
+                probe_apis=True,
+                urlopen_fn=fake_urlopen_disabled,
+            )
+            self.assertFalse(post_fail["ready"])
+            api_fail = next(c for c in post_fail["checks"] if c["name"] == "Google APIs & OAuth Permissions")
+            self.assertEqual(api_fail["status"], "FAIL")
+            self.assertIn("admob.googleapis.com=API_DISABLED", api_fail["detail"])
+            self.assertIn("apis/library/admob.googleapis.com?project=sudoku-39a24", api_fail["fix"])
+
+            # Post-OAuth live probe passes when all APIs respond OK
+            def fake_urlopen_ok(req, timeout=20):  # type: ignore[no-untyped-def]
+                url = req.full_url
+                if "oauth2.googleapis.com/tokeninfo" in url:
+                    return _OkResp({"scope": " ".join(setup_wizard.google_oauth_setup.resolve_scopes("all"))})
+                if "oauth2.googleapis.com/token" in url:
+                    return _OkResp({"access_token": "ya29.tok"})
+                return _OkResp({})
+
+            post_ok = setup_wizard.run_doctor(
+                project_root=tmp,
+                env_file=env_path,
+                probe_apis=True,
+                urlopen_fn=fake_urlopen_ok,
+            )
+            self.assertTrue(post_ok["ready"])
+            api_ok = next(c for c in post_ok["checks"] if c["name"] == "Google APIs & OAuth Permissions")
+            self.assertEqual(api_ok["status"], "PASS")
 
     def test_enable_apis_plan_contains_project_scoped_command_and_links(self) -> None:
         plan = setup_wizard.build_enable_apis_plan("my-gcp-proj")
         self.assertIn("--project=my-gcp-proj", plan["gcloudCommand"])
         self.assertIn("androidpublisher.googleapis.com", plan["gcloudCommand"])
         self.assertIn("project=my-gcp-proj", plan["links"]["oauth_clients"])
+        self.assertIn("project=my-gcp-proj", plan["links"]["oauth_scopes"])
+        self.assertEqual(
+            plan["apiLinks"]["admob.googleapis.com"],
+            "https://console.cloud.google.com/apis/library/admob.googleapis.com?project=my-gcp-proj",
+        )
 
 
 if __name__ == "__main__":

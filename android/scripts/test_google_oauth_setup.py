@@ -448,6 +448,76 @@ class GoogleOAuthSetupTests(unittest.TestCase):
         self.assertIn("ops@example.com", out)
         self.assertIn("https://console.cloud.google.com/auth/branding", out)
 
+    def test_probe_api_access_and_prerequisites_diagnostics(self) -> None:
+        import urllib.error
+
+        def fake_urlopen(req, timeout=15):  # type: ignore[no-untyped-def]
+            url = req.full_url
+            if "androidpublisher.googleapis.com" in url:
+                err = json.dumps({"error": {"code": 404, "message": "Edit 0 was not found."}}).encode("utf-8")
+                raise urllib.error.HTTPError(url, 404, "Not Found", {}, io.BytesIO(err))
+            if "admob.googleapis.com" in url:
+                err = json.dumps({"error": {"code": 403, "message": "AdMob API has not been used in project sudoku-39a24", "details": [{"reason": "SERVICE_DISABLED"}]}}).encode("utf-8")
+                raise urllib.error.HTTPError(url, 403, "Forbidden", {}, io.BytesIO(err))
+            if "adsense.googleapis.com" in url:
+                err = json.dumps({"error": {"code": 403, "message": "The caller does not have permission"}}).encode("utf-8")
+                raise urllib.error.HTTPError(url, 403, "Forbidden", {}, io.BytesIO(err))
+            if "firestore.googleapis.com" in url:
+                return _FakeResponse({"databases": []})
+            if "identitytoolkit.googleapis.com" in url:
+                err = json.dumps({"error": {"code": 404, "message": "CONFIGURATION_NOT_FOUND"}}).encode("utf-8")
+                raise urllib.error.HTTPError(url, 404, "Not Found", {}, io.BytesIO(err))
+            return _FakeResponse({})
+
+        scopes = google_oauth_setup.resolve_scopes("all")
+        granted = [s for s in scopes if s != google_oauth_setup.SCOPE_FIREBASE]
+        results = google_oauth_setup.probe_api_access(
+            "ya29.test",
+            scopes=scopes,
+            project_id="sudoku-39a24",
+            package_name="com.wit4you.sudoku",
+            admob_publisher_id="ca-app-pub-8206163326690873~7929142390",
+            granted_scopes=granted,
+            urlopen_fn=fake_urlopen,
+        )
+        by_scope = {r["scope"]: r for r in results}
+        self.assertEqual(by_scope[google_oauth_setup.SCOPE_PLAY]["status"], "OK")
+        self.assertEqual(by_scope[google_oauth_setup.SCOPE_ADMOB]["status"], "API_DISABLED")
+        self.assertEqual(by_scope[google_oauth_setup.SCOPE_ADSENSE]["status"], "PERMISSION_DENIED")
+        self.assertEqual(by_scope[google_oauth_setup.SCOPE_FIRESTORE]["status"], "OK")
+        self.assertEqual(by_scope[google_oauth_setup.SCOPE_FIREBASE]["status"], "MISSING_SCOPE")
+        self.assertEqual(by_scope[google_oauth_setup.SCOPE_IDENTITYTOOLKIT]["status"], "NOT_INITIALIZED")
+
+        # Without publisher/app ID, AdMob probe returns SKIPPED instead of hitting /v1/accounts
+        skipped = google_oauth_setup.probe_api_access(
+            "ya29.test",
+            scopes=[google_oauth_setup.SCOPE_ADMOB],
+            granted_scopes=scopes,
+            urlopen_fn=fake_urlopen,
+        )
+        self.assertEqual(skipped[0]["status"], "SKIPPED")
+        self.assertEqual(
+            google_oauth_setup.normalize_admob_publisher_id("", "ca-app-pub-8206163326690873~7929142390"),
+            "pub-8206163326690873",
+        )
+
+        buf = io.StringIO()
+        google_oauth_setup.print_access_denied_help(
+            {"client_id": "972618371517-x.apps.googleusercontent.com", "project_id": "sudoku-39a24"},
+            scopes,
+            project_id="sudoku-39a24",
+            contact_email="wit4you.com@gmail.com",
+            profile="all",
+            error_reason="access_denied",
+            stream=buf,
+        )
+        text = buf.getvalue()
+        self.assertIn("access_denied", text)
+        self.assertIn("wit4you.com@gmail.com", text)
+        self.assertIn("https://console.cloud.google.com/auth/audience?project=sudoku-39a24", text)
+        self.assertIn("https://console.cloud.google.com/auth/scopes?project=sudoku-39a24", text)
+        self.assertIn("https://console.cloud.google.com/apis/library/androidpublisher.googleapis.com?project=sudoku-39a24", text)
+
 
 if __name__ == "__main__":
     unittest.main()
