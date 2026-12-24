@@ -1,6 +1,6 @@
 # ==============================================================================
 # Declarative Build, Helm Deploy & Cloudflare Tunnel Manifest (k8s-ctl)
-# Location: ./package.yaml
+# Template only — rendered dynamically per app into .deploy-staging/ by publish.sh
 # ==============================================================================
 location: .
 project: library
@@ -10,15 +10,15 @@ build:
   bump: patch
 
 images:
-  - name: wordlearn-web
+  - name: flutter-web
     path: .
     helm_image_key: image
 
 deploy:
   type: helm
-  namespace: wordlearn-web
+  namespace: flutter-web
   helm:
-    release: wordlearn-web
+    release: flutter-web
     chart: ./chart
     values:
       - ./chart/values.yaml
@@ -31,5 +31,5 @@ tunnel:
   namespace: cloudflared
   replicas: 2
   expose:
-    - hostname: "wordlearn.${CF_DOMAIN}"
-      service: "http://wordlearn-web.wordlearn-web.svc.cluster.local:80"
+    - hostname: "app.${CF_DOMAIN}"
+      service: "http://flutter-web.flutter-web.svc.cluster.local:80"

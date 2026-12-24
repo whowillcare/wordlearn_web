@@ -76,7 +76,7 @@ class EnsureAdsTests(unittest.TestCase):
                 html = handle.read()
                 self.assertEqual(html.count(ensure_ads.ADS_MARKER_START), 1)
                 self.assertEqual(html.count("adsbygoogle.js?client=ca-pub-1234567890123456"), 1)
-                self.assertIn("window.__WORDLEARN_ADS__ =", html)
+                self.assertIn("window.__WEB_ADS__ =", html)
 
     def test_api_list_discovers_existing_units_without_create(self) -> None:
         calls: list[tuple[str, str]] = []
@@ -104,6 +104,8 @@ class EnsureAdsTests(unittest.TestCase):
 
         cfg = {
             "ADSENSE_CLIENT_ID": "ca-pub-999",
+            "ADSENSE_BANNER_UNIT_NAME": "WordLearn Web Banner",
+            "ADSENSE_DETAIL_UNIT_NAME": "WordLearn Web Detail",
             "ADSENSE_API_TOKEN": "token-abc",
         }
         ads_config, updates = ensure_ads.resolve_ad_units(cfg, urlopen_fn=fake_urlopen)
@@ -148,6 +150,8 @@ class EnsureAdsTests(unittest.TestCase):
 
         cfg = {
             "ADSENSE_CLIENT_ID": "ca-pub-888",
+            "ADSENSE_BANNER_UNIT_NAME": "WordLearn Web Banner",
+            "ADSENSE_DETAIL_UNIT_NAME": "WordLearn Web Detail",
             "ADSENSE_API_TOKEN": "token-xyz",
             "ADSENSE_AUTO_CREATE": "true",
         }

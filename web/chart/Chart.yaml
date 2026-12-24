@@ -1,6 +1,6 @@
 apiVersion: v2
-name: wordlearn-web
-description: Helm chart for the WordLearn Flutter Web release served via nginx and Cloudflare Tunnel
+name: flutter-web
+description: Generic Helm chart for Flutter Web releases served via nginx and Cloudflare Tunnel
 type: application
 version: 0.1.0
 appVersion: "0.1.0"

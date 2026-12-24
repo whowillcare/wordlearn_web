@@ -327,6 +327,8 @@ class GoogleOAuthSetupTests(unittest.TestCase):
             ads_cfg, _ = ensure_ads.resolve_ad_units(
                 {
                     "ADSENSE_CLIENT_ID": "ca-pub-555",
+                    "ADSENSE_BANNER_UNIT_NAME": "WordLearn Web Banner",
+                    "ADSENSE_DETAIL_UNIT_NAME": "WordLearn Web Detail",
                     "ADSENSE_OAUTH_CLIENT_JSON": client_json,
                     "ADSENSE_OAUTH_REFRESH_TOKEN": "1//refresh",
                 },

@@ -1,22 +1,22 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ include "wordlearn-web.fullname" . }}
+  name: {{ include "flutter-web.fullname" . }}
   labels:
-    {{- include "wordlearn-web.labels" . | nindent 4 }}
+    {{- include "flutter-web.labels" . | nindent 4 }}
 spec:
   replicas: {{ .Values.replicaCount }}
   selector:
     matchLabels:
-      {{- include "wordlearn-web.selectorLabels" . | nindent 6 }}
+      {{- include "flutter-web.selectorLabels" . | nindent 6 }}
   template:
     metadata:
       labels:
-        {{- include "wordlearn-web.selectorLabels" . | nindent 8 }}
+        {{- include "flutter-web.selectorLabels" . | nindent 8 }}
     spec:
       containers:
         - name: {{ .Chart.Name }}
-          image: {{ include "wordlearn-web.image" . | quote }}
+          image: {{ include "flutter-web.image" . | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           ports:
             - name: http

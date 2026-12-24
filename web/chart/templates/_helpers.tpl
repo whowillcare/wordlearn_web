@@ -1,8 +1,8 @@
-{{- define "wordlearn-web.name" -}}
+{{- define "flutter-web.name" -}}
 {{- default .Chart.Name .Values.nameOverride | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
 
-{{- define "wordlearn-web.fullname" -}}
+{{- define "flutter-web.fullname" -}}
 {{- if .Values.fullnameOverride -}}
 {{- .Values.fullnameOverride | trunc 63 | trimSuffix "-" -}}
 {{- else -}}
@@ -10,19 +10,19 @@
 {{- end -}}
 {{- end -}}
 
-{{- define "wordlearn-web.labels" -}}
-app.kubernetes.io/name: {{ include "wordlearn-web.name" . }}
+{{- define "flutter-web.labels" -}}
+app.kubernetes.io/name: {{ include "flutter-web.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}
 app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- end -}}
 
-{{- define "wordlearn-web.selectorLabels" -}}
-app.kubernetes.io/name: {{ include "wordlearn-web.name" . }}
+{{- define "flutter-web.selectorLabels" -}}
+app.kubernetes.io/name: {{ include "flutter-web.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
 
-{{- define "wordlearn-web.image" -}}
+{{- define "flutter-web.image" -}}
 {{- $registry := .Values.image.registry | default ((.Values.global).imageRegistry | default "") -}}
 {{- if and $registry (not (hasPrefix (printf "%s/" $registry) .Values.image.repository)) -}}
 {{- printf "%s/%s:%s" $registry .Values.image.repository .Values.image.tag -}}

@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# WordLearn Web Release & Kubernetes Publish Script
-# Uses `.env` (or CLI overrides) and delegates build/Helm/Cloudflare Tunnel
-# rollout to `k8s-ctl` from the sibling k8s platform repository.
+# Generic Flutter Web Release & Kubernetes Publish Script
+# Uses `.env` (or CLI overrides) and parent `pubspec.yaml` metadata, renders
+# app-specific Helm Chart.yaml / values.yaml / package.yaml into a gitignored
+# staging directory, and delegates build/Helm/Cloudflare Tunnel rollout to
+# `k8s-ctl` from the sibling k8s platform repository.
 # ==============================================================================
 
 set -euo pipefail
@@ -26,14 +28,15 @@ show_usage() {
   cat << EOF
 Usage: $(basename "$0") [options]
 
-Build WordLearn for Web, prepare ./dist, rewrite SEO canonical URLs to match
+Build a Flutter project for Web, prepare ./dist, render app-specific Helm and
+k8s-ctl manifests from .env + pubspec.yaml, rewrite SEO canonical URLs to match
 WEB_URL, and publish to Kubernetes via k8s-ctl (Helm + Cloudflare Tunnel).
 
 Options:
   --env-file <path>      Path to .env file (default: ./deploy/web/.env or ./.env)
-  --url, --hostname <u>  Override WEB_URL (e.g. https://wordlearn.yourdomain.com)
+  --url, --hostname <u>  Override WEB_URL (e.g. https://app.yourdomain.com)
   --k8s-dir <dir>        Override k8s repo path containing bin/k8s-ctl
-  -n, --namespace <ns>   Override target Kubernetes namespace (default: wordlearn-web)
+  -n, --namespace <ns>   Override target Kubernetes namespace (default: APP_NAME or pubspec name)
   --base-href <path>     Override Flutter --base-href (default: /)
   --skip-flutter-build   Reuse existing <flutter>/build/web without running flutter build
   --build-only           Prepare ./dist only; do not invoke k8s-ctl deploy
@@ -47,14 +50,14 @@ Options:
 Examples:
   cp .env.example .env && \$EDITOR .env
   ./publish.sh --dry-run
-  ./publish.sh --url https://wordlearn.yourdomain.com
-  ./publish.sh --skip-flutter-build --build-only --url https://wordlearn.example.com
+  ./publish.sh --url https://app.yourdomain.com
+  ./publish.sh --skip-flutter-build --build-only --url https://app.example.com
   ./publish.sh --undeploy
 EOF
 }
 
-log_info() { echo "[wordlearn-web] $*"; }
-log_err() { echo "[wordlearn-web] ERROR: $*" >&2; }
+log_info() { echo "[web-publish] $*"; }
+log_err() { echo "[web-publish] ERROR: $*" >&2; }
 
 parse_args() {
   while [[ $# -gt 0 ]]; do
@@ -224,6 +227,7 @@ print(f"{host}|{origin}|{base_href}")
 
 sync_dist_from_flutter() {
   local build_web_dir="$1"
+  local exclude_csv="${2:-}"
   local dist_dir="${SUBMODULE_DIR}/dist"
 
   if [[ ! -d "${build_web_dir}" || ! -f "${build_web_dir}/index.html" ]]; then
@@ -231,22 +235,39 @@ sync_dist_from_flutter() {
     exit 1
   fi
 
+  local rsync_excludes=()
+  local raw_item item
+  if [[ -n "${exclude_csv}" ]]; then
+    IFS=',' read -ra _ex_items <<< "${exclude_csv}"
+    for raw_item in "${_ex_items[@]}"; do
+      item="$(echo "${raw_item}" | xargs)"
+      [[ -n "${item}" ]] && rsync_excludes+=(--exclude "${item}")
+    done
+  fi
+
   mkdir -p "${dist_dir}"
   if command -v rsync >/dev/null 2>&1; then
-    rsync -a --delete --exclude 'assets/assets/dictionary.db' "${build_web_dir}/" "${dist_dir}/"
+    rsync -a --delete "${rsync_excludes[@]}" "${build_web_dir}/" "${dist_dir}/"
   else
     rm -rf "${dist_dir}"
     mkdir -p "${dist_dir}"
     cp -a "${build_web_dir}/." "${dist_dir}/"
-    rm -f "${dist_dir}/assets/assets/dictionary.db"
+    if [[ -n "${exclude_csv}" ]]; then
+      IFS=',' read -ra _ex_items <<< "${exclude_csv}"
+      for raw_item in "${_ex_items[@]}"; do
+        item="$(echo "${raw_item}" | xargs)"
+        [[ -n "${item}" ]] && rm -rf "${dist_dir:?}/${item}"
+      done
+    fi
   fi
-  rm -f "${dist_dir}/assets/assets/dictionary.db"
 }
 
 rewrite_seo_urls() {
   local dist_dir="${SUBMODULE_DIR}/dist"
   local target_origin="$1"
   local support_email="${2:-}"
+  local source_origin="${3:-}"
+  local source_email="${4:-}"
   [[ -z "${target_origin}" && -z "${support_email}" ]] && return 0
 
   python3 -c '
@@ -255,8 +276,8 @@ import datetime, os, re, sys
 dist_dir = sys.argv[1]
 origin = sys.argv[2].rstrip("/")
 support_email = sys.argv[3].strip()
-old_origin = "https://word-le-earn.web.app"
-old_email = "support@word-le-earn.web.app"
+old_origin = sys.argv[4].rstrip("/")
+old_email = sys.argv[5].strip()
 today = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
 
 for rel in ("index.html", "privacy.html", "terms.html", "sitemap.xml", "robots.txt", "llms.txt", "llms-full.txt"):
@@ -266,16 +287,16 @@ for rel in ("index.html", "privacy.html", "terms.html", "sitemap.xml", "robots.t
     with open(path, "r", encoding="utf-8") as f:
         content = f.read()
     updated = content
-    if origin:
+    if origin and old_origin:
         updated = updated.replace(old_origin, origin)
-    if support_email:
+    if support_email and old_email:
         updated = updated.replace(old_email, support_email)
     if rel == "sitemap.xml":
         updated = re.sub(r"<lastmod>\d{4}-\d{2}-\d{2}</lastmod>", f"<lastmod>{today}</lastmod>", updated)
     if updated != content:
         with open(path, "w", encoding="utf-8") as f:
             f.write(updated)
-' "${dist_dir}" "${target_origin}" "${support_email}"
+' "${dist_dir}" "${target_origin}" "${support_email}" "${source_origin}" "${source_email}"
 }
 
 main() {
@@ -292,7 +313,6 @@ main() {
   local web_url="${CLI_URL:-${WEB_URL:-}}"
   local env_base_href="${BASE_HREF:-}"
   local effective_base_href="${CLI_BASE_HREF:-${env_base_href}}"
-  local k8s_namespace="${CLI_NAMESPACE:-${K8S_NAMESPACE:-wordlearn-web}}"
   local enable_tunnel="${ENABLE_TUNNEL:-true}"
   [[ "${DISABLE_TUNNEL}" == "true" ]] && enable_tunnel="false"
 
@@ -303,6 +323,15 @@ main() {
 
   local flutter_dir=""
   flutter_dir="$(resolve_flutter_dir || true)"
+
+  if [[ -z "${flutter_dir}" && "${DRY_RUN}" != "true" && "${UNDEPLOY}" != "true" ]]; then
+    log_err "Could not locate Flutter project directory (pubspec.yaml). Set FLUTTER_PROJECT_DIR in .env."
+    exit 1
+  fi
+
+  local version_file="${WEB_VERSION_FILE:-${flutter_dir}/VERSION}"
+  local staging_dir="${SUBMODULE_DIR}/.deploy-staging"
+  local render_script="${SUBMODULE_DIR}/scripts/render_manifests.py"
 
   local k8s_dir="" k8s_ctl=""
   if [[ "${BUILD_ONLY}" != "true" ]]; then
@@ -327,8 +356,28 @@ main() {
     fi
   fi
 
+  # Render app-specific Helm chart & package.yaml into gitignored staging directory
+  local render_args=(
+    --web-dir "${SUBMODULE_DIR}"
+    --staging-dir "${staging_dir}"
+    --flutter-dir "${flutter_dir}"
+    --env-file "${ENV_FILE}"
+    --version-file "${version_file}"
+    --shell-exports
+  )
+  [[ -n "${CLI_NAMESPACE}" ]] && render_args+=(--namespace "${CLI_NAMESPACE}")
+  [[ -n "${web_hostname}" ]] && render_args+=(--hostname "${web_hostname}")
+
+  local RESOLVED_APP_NAME="" RESOLVED_APP_DESCRIPTION="" RESOLVED_APP_VERSION=""
+  local RESOLVED_IMAGE_PROJECT="" RESOLVED_IMAGE_NAME="" RESOLVED_IMAGE_REPOSITORY=""
+  local RESOLVED_HELM_RELEASE="" RESOLVED_K8S_NAMESPACE="" RESOLVED_TUNNEL_HOSTNAME=""
+  eval "$(python3 "${render_script}" "${render_args[@]}")"
+
+  local k8s_namespace="${RESOLVED_K8S_NAMESPACE}"
+  local helm_release="${RESOLVED_HELM_RELEASE}"
+
   if [[ "${UNDEPLOY}" == "true" ]]; then
-    local undeploy_args=("${SUBMODULE_DIR}" --namespace "${k8s_namespace}")
+    local undeploy_args=("${staging_dir}" --namespace "${k8s_namespace}")
     if [[ -n "${web_hostname}" ]]; then
       undeploy_args+=(--hostname "${web_hostname}")
     fi
@@ -343,7 +392,7 @@ main() {
       log_info "[dry-run] Would run: ${k8s_ctl} undeploy ${undeploy_args[*]}"
       exit 0
     fi
-    log_info "Undeploying ${k8s_namespace} via ${k8s_ctl}..."
+    log_info "Undeploying ${helm_release} in namespace ${k8s_namespace} via ${k8s_ctl}..."
     exec "${k8s_ctl}" undeploy "${undeploy_args[@]}"
   fi
 
@@ -352,11 +401,6 @@ main() {
       log_err "Set a real WEB_URL (not '${web_hostname:-empty}') in ${ENV_FILE} or pass --url <url>."
       exit 1
     fi
-  fi
-
-  if [[ -z "${flutter_dir}" ]]; then
-    log_err "Could not locate Flutter project directory (pubspec.yaml). Set FLUTTER_PROJECT_DIR in .env."
-    exit 1
   fi
 
   local ads_script="${SUBMODULE_DIR}/scripts/ensure_ads.py"
@@ -398,11 +442,11 @@ main() {
       fi
     fi
 
-    log_info "Syncing web artifacts into ${SUBMODULE_DIR}/dist (excluding native dictionary.db)..."
-    sync_dist_from_flutter "${flutter_dir}/build/web"
+    log_info "Syncing web artifacts into ${SUBMODULE_DIR}/dist..."
+    sync_dist_from_flutter "${flutter_dir}/build/web" "${WEB_EXCLUDE_ASSETS:-}"
     if [[ -n "${web_origin}" || -n "${SUPPORT_EMAIL:-}" ]]; then
       log_info "Rewriting SEO canonical/sitemap/legal URLs (${web_origin:-default origin})..."
-      rewrite_seo_urls "${web_origin}" "${SUPPORT_EMAIL:-}"
+      rewrite_seo_urls "${web_origin}" "${SUPPORT_EMAIL:-}" "${SEO_SOURCE_ORIGIN:-}" "${SEO_SOURCE_EMAIL:-}"
     fi
     if [[ -f "${firebase_script}" ]]; then
       local firebase_args=(--dist-dir "${SUBMODULE_DIR}/dist" --env-file "${ENV_FILE}")
@@ -414,6 +458,9 @@ main() {
       log_info "Provisioning web AdSense configuration into ${SUBMODULE_DIR}/dist..."
       python3 "${ads_script}" --dist-dir "${SUBMODULE_DIR}/dist" "${ads_args[@]}"
     fi
+
+    # Refresh staging dir with final dist/ for k8s-ctl Docker build
+    python3 "${render_script}" "${render_args[@]}" --copy-dist >/dev/null
   fi
 
   if [[ "${BUILD_ONLY}" == "true" ]]; then
@@ -421,16 +468,14 @@ main() {
     exit 0
   fi
 
-  local deploy_args=("${SUBMODULE_DIR}" --build --namespace "${k8s_namespace}" --no-tunnel)
+  local deploy_args=("${staging_dir}" --build --namespace "${k8s_namespace}" --no-tunnel)
   if [[ -n "${k8s_dns_env_resolved}" ]]; then
     deploy_args+=(--env-file "${k8s_dns_env_resolved}")
   fi
 
-  local version_file="${WEB_VERSION_FILE:-${flutter_dir}/VERSION}"
-
   local expose_args=()
   if [[ "${enable_tunnel}" == "true" && -n "${web_hostname}" ]]; then
-    expose_args=(wordlearn-web "${web_hostname}" -n "${k8s_namespace}")
+    expose_args=("${helm_release}" "${web_hostname}" -n "${k8s_namespace}")
     if [[ -n "${k8s_dns_env_resolved}" ]]; then
       expose_args+=(--env-file "${k8s_dns_env_resolved}")
     fi
@@ -439,16 +484,20 @@ main() {
   if [[ "${DRY_RUN}" == "true" ]]; then
     log_info "Resolved Configuration:"
     log_info "  Flutter Dir : ${flutter_dir}"
-    log_info "  Submodule   : ${SUBMODULE_DIR}"
+    log_info "  App Name    : ${RESOLVED_APP_NAME}"
+    log_info "  Description : ${RESOLVED_APP_DESCRIPTION}"
+    log_info "  Image Repo  : ${RESOLVED_IMAGE_REPOSITORY} (${RESOLVED_APP_VERSION})"
+    log_info "  Helm Release: ${helm_release}"
+    log_info "  Namespace   : ${k8s_namespace}"
+    log_info "  Staging Dir : ${staging_dir}"
     log_info "  Version File: ${version_file}"
     log_info "  k8s-ctl     : ${k8s_ctl}"
-    log_info "  Namespace   : ${k8s_namespace}"
     log_info "  WEB_URL     : ${web_url:-<unset>}"
     log_info "  Hostname    : ${web_hostname:-<unset>}"
     log_info "  Base Href   : ${base_href}"
     log_info "  Tunnel      : ${enable_tunnel}"
     if command -v helm >/dev/null 2>&1; then
-      helm lint "${SUBMODULE_DIR}/chart"
+      helm lint "${staging_dir}/chart"
     fi
     if [[ -f "${firebase_script}" ]]; then
       local firebase_dry_args=(--dry-run --env-file "${ENV_FILE}")
@@ -466,7 +515,7 @@ main() {
   fi
 
   _SYNC_VERSION_SRC="${version_file}"
-  _SYNC_VERSION_CTX="${SUBMODULE_DIR}/VERSION"
+  _SYNC_VERSION_CTX="${staging_dir}/VERSION"
   sync_back_version() {
     if [[ -n "${_SYNC_VERSION_CTX:-}" && -f "${_SYNC_VERSION_CTX}" ]]; then
       mkdir -p "$(dirname "${_SYNC_VERSION_SRC}")"
@@ -480,12 +529,12 @@ main() {
     cp "${version_file}" "${_SYNC_VERSION_CTX}"
   fi
 
-  log_info "Publishing WordLearn Web to Kubernetes via ${k8s_ctl}..."
+  log_info "Publishing ${RESOLVED_APP_NAME} (${RESOLVED_IMAGE_REPOSITORY}) to Kubernetes via ${k8s_ctl}..."
   "${k8s_ctl}" deploy "${deploy_args[@]}"
   sync_back_version
   trap - EXIT
   if [[ ${#expose_args[@]} -gt 0 ]]; then
-    log_info "Exposing Service wordlearn-web in namespace '${k8s_namespace}' via Cloudflare Tunnel..."
+    log_info "Exposing Service ${helm_release} in namespace '${k8s_namespace}' via Cloudflare Tunnel..."
     exec "${k8s_ctl}" expose "${expose_args[@]}"
   fi
 }

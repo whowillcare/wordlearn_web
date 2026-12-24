@@ -276,7 +276,7 @@ def sync_authorized_domains(
 
     if dry_run:
         print(
-            "[wordlearn-firebase] [dry-run] Target Firebase Auth authorizedDomains: "
+            "[firebase-web] [dry-run] Target Firebase Auth authorizedDomains: "
             f"{', '.join(cleaned_targets)}"
         )
         return False
@@ -287,12 +287,12 @@ def sync_authorized_domains(
         msg = f"Could not refresh OAuth token for Firebase Auth authorizedDomains sync: {exc}"
         if strict:
             raise RuntimeError(msg) from exc
-        print(f"[wordlearn-firebase] WARN: {msg}")
+        print(f"[firebase-web] WARN: {msg}")
         return False
 
     if not token:
         print(
-            "[wordlearn-firebase] Skipping Firebase Auth authorizedDomains sync "
+            "[firebase-web] Skipping Firebase Auth authorizedDomains sync "
             "(no FIREBASE_AUTH_API_TOKEN or ADSENSE_OAUTH_* credentials configured). "
             "Run deploy/android/scripts/google_oauth_setup.py --profile web or verify "
             f"domains in Firebase Console -> Authentication -> Settings -> Authorized domains: "
@@ -320,7 +320,7 @@ def sync_authorized_domains(
 
         if not missing:
             print(
-                "[wordlearn-firebase] Firebase Auth authorizedDomains already includes: "
+                "[firebase-web] Firebase Auth authorizedDomains already includes: "
                 f"{', '.join(cleaned_targets)}"
             )
             return True
@@ -335,7 +335,7 @@ def sync_authorized_domains(
             urlopen_fn=urlopen_fn,
         )
         print(
-            "[wordlearn-firebase] Added domain(s) to Firebase Auth authorizedDomains: "
+            "[firebase-web] Added domain(s) to Firebase Auth authorizedDomains: "
             f"{', '.join(missing)}"
         )
         return True
@@ -352,13 +352,13 @@ def sync_authorized_domains(
         )
         if strict:
             raise RuntimeError(msg) from exc
-        print(f"[wordlearn-firebase] WARN: {msg}")
+        print(f"[firebase-web] WARN: {msg}")
         return False
     except Exception as exc:
         msg = f"Failed to sync Firebase Auth authorizedDomains: {exc}"
         if strict:
             raise RuntimeError(msg) from exc
-        print(f"[wordlearn-firebase] WARN: {msg}")
+        print(f"[firebase-web] WARN: {msg}")
         return False
 
 
@@ -368,9 +368,9 @@ def print_cloud_console_oauth_checklist(project_id: str, auth_domain: str) -> No
         return
     proj_qs = f"?project={urllib.parse.quote(project_id)}" if project_id else ""
     print(
-        "[wordlearn-firebase] Custom authDomain Option A enabled "
+        "[firebase-web] Custom authDomain Option A enabled "
         f"(nginx proxy -> https://{project_id}.firebaseapp.com).\n"
-        "[wordlearn-firebase] One-time Google Cloud Console OAuth Web Client check "
+        "[firebase-web] One-time Google Cloud Console OAuth Web Client check "
         "(Google has no public API to modify standard OAuth Client URIs):\n"
         f"  1. Open: https://console.cloud.google.com/apis/credentials{proj_qs}\n"
         "  2. Edit your Firebase Web OAuth 2.0 Client ID ('Web client (auto created by Google Service)')\n"
@@ -398,7 +398,7 @@ def run(args: argparse.Namespace) -> int:
     if overrides:
         if args.dry_run:
             print(
-                "[wordlearn-firebase] [dry-run] Firebase Web overrides: "
+                "[firebase-web] [dry-run] Firebase Web overrides: "
                 f"projectId={overrides.get('projectId', '<default>')}, "
                 f"authDomain={overrides.get('authDomain', '<default>')}, "
                 f"appId={overrides.get('appId', '<default>')}, "
@@ -408,7 +408,7 @@ def run(args: argparse.Namespace) -> int:
         elif args.dist_dir:
             if not os.path.isfile(sw_path):
                 print(
-                    f"[wordlearn-firebase] Note: {sw_path} not found; skipping service worker rewrite."
+                    f"[firebase-web] Note: {sw_path} not found; skipping service worker rewrite."
                 )
             else:
                 with open(sw_path, "r", encoding="utf-8") as handle:
@@ -418,23 +418,23 @@ def run(args: argparse.Namespace) -> int:
                     with open(sw_path, "w", encoding="utf-8") as handle:
                         handle.write(updated)
                     print(
-                        f"[wordlearn-firebase] Updated {sw_path} "
+                        f"[firebase-web] Updated {sw_path} "
                         f"(appId={overrides.get('appId', '<unchanged>')}, "
                         f"measurementId={overrides.get('measurementId', '<unchanged>')})."
                     )
                 else:
                     print(
-                        f"[wordlearn-firebase] {sw_path} already matches Firebase Web overrides."
+                        f"[firebase-web] {sw_path} already matches Firebase Web overrides."
                     )
     else:
         print(
-            "[wordlearn-firebase] No FIREBASE_WEB_* overrides set; using bundled defaults."
+            "[firebase-web] No FIREBASE_WEB_* overrides set; using bundled defaults."
         )
 
     if custom_auth and effective_project_id:
         if args.dry_run:
             print(
-                "[wordlearn-firebase] [dry-run] Option A nginx auth proxy would target: "
+                "[firebase-web] [dry-run] Option A nginx auth proxy would target: "
                 f"https://{effective_project_id}.firebaseapp.com"
             )
         elif args.dist_dir:
@@ -443,7 +443,7 @@ def run(args: argparse.Namespace) -> int:
             with open(proxy_path, "w", encoding="utf-8") as handle:
                 handle.write(proxy_content)
             print(
-                f"[wordlearn-firebase] Wrote Option A nginx auth proxy snippet -> {proxy_path}"
+                f"[firebase-web] Wrote Option A nginx auth proxy snippet -> {proxy_path}"
             )
         print_cloud_console_oauth_checklist(effective_project_id, effective_auth_domain)
     elif not args.dry_run and args.dist_dir:
@@ -498,7 +498,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return run(parse_args(argv))
     except Exception as exc:
-        print(f"[wordlearn-firebase] ERROR: {exc}", file=sys.stderr)
+        print(f"[firebase-web] ERROR: {exc}", file=sys.stderr)
         return 1
 
 

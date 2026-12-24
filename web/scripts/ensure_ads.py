@@ -17,10 +17,10 @@ from typing import Any, Callable
 ADSENSE_API_BASE = "https://adsense.googleapis.com/v2"
 GOOGLE_OAUTH_TOKEN_URL = "https://oauth2.googleapis.com/token"
 GOOGLE_SELLER_TAG = "f08c47fec0942fa0"
-ADS_MARKER_START = "<!-- WORDLEARN_ADS_START -->"
-ADS_MARKER_END = "<!-- WORDLEARN_ADS_END -->"
-AMP_BODY_MARKER_START = "<!-- WORDLEARN_AMP_ADS_START -->"
-AMP_BODY_MARKER_END = "<!-- WORDLEARN_AMP_ADS_END -->"
+ADS_MARKER_START = "<!-- WEB_ADS_START -->"
+ADS_MARKER_END = "<!-- WEB_ADS_END -->"
+AMP_BODY_MARKER_START = "<!-- WEB_AMP_ADS_START -->"
+AMP_BODY_MARKER_END = "<!-- WEB_AMP_ADS_END -->"
 
 
 def parse_bool(value: str | None, default: bool) -> bool:
@@ -283,8 +283,8 @@ def resolve_ad_units(
         )
 
     unit_names = {
-        "banner": cfg.get("ADSENSE_BANNER_UNIT_NAME", "").strip() or "WordLearn Web Banner",
-        "detail": cfg.get("ADSENSE_DETAIL_UNIT_NAME", "").strip() or "WordLearn Web Detail",
+        "banner": cfg.get("ADSENSE_BANNER_UNIT_NAME", "").strip() or "Web Banner",
+        "detail": cfg.get("ADSENSE_DETAIL_UNIT_NAME", "").strip() or "Web Detail",
     }
     raw_banner_slot = cfg.get("ADSENSE_BANNER_SLOT", "").strip()
     raw_detail_slot = cfg.get("ADSENSE_DETAIL_SLOT", "").strip()
@@ -462,25 +462,21 @@ def inject_ads_into_dist(dist_dir: str, ads_config: dict[str, Any]) -> None:
     with open(index_path, "r", encoding="utf-8") as handle:
         html = handle.read()
 
-    # Strip any previous injected blocks so repeated runs remain idempotent.
-    head_pattern = re.compile(
-        rf"\s*{re.escape(ADS_MARKER_START)}.*?{re.escape(ADS_MARKER_END)}",
-        re.DOTALL,
-    )
-    html = head_pattern.sub("", html)
-
-    body_pattern = re.compile(
-        rf"\s*{re.escape(AMP_BODY_MARKER_START)}.*?{re.escape(AMP_BODY_MARKER_END)}",
-        re.DOTALL,
-    )
-    html = body_pattern.sub("", html)
+    # Strip any previous injected blocks (current or legacy app-prefixed) so repeated runs stay idempotent.
+    for start_pat, end_pat in (
+        (r"<!--\s*(?:[A-Z0-9_]+_)?ADS_START\s*-->", r"<!--\s*(?:[A-Z0-9_]+_)?ADS_END\s*-->"),
+        (r"<!--\s*(?:[A-Z0-9_]+_)?AMP_ADS_START\s*-->", r"<!--\s*(?:[A-Z0-9_]+_)?AMP_ADS_END\s*-->"),
+    ):
+        block_pattern = re.compile(rf"\s*{start_pat}.*?{end_pat}", re.DOTALL)
+        html = block_pattern.sub("", html)
 
     amp_auto_ads = bool(ads_config.get("ampAutoAds", False))
+    global_var = str(ads_config.get("globalVar") or "__WEB_ADS__").strip() or "__WEB_ADS__"
     runtime_json = json.dumps(runtime_payload, separators=(",", ":"))
     head_lines = [
         f"  {ADS_MARKER_START}",
         f'  <meta name="google-adsense-account" content="{ca_pub_id}">',
-        f"  <script>window.__WORDLEARN_ADS__ = {runtime_json};</script>",
+        f"  <script>window.{global_var} = {runtime_json};</script>",
         "  <script async"
         f' src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client={ca_pub_id}"'
         ' crossorigin="anonymous"></script>',

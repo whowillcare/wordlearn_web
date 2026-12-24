@@ -1,13 +1,13 @@
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ include "wordlearn-web.fullname" . }}
+  name: {{ include "flutter-web.fullname" . }}
   labels:
-    {{- include "wordlearn-web.labels" . | nindent 4 }}
+    {{- include "flutter-web.labels" . | nindent 4 }}
 spec:
   type: {{ .Values.service.type }}
   selector:
-    {{- include "wordlearn-web.selectorLabels" . | nindent 4 }}
+    {{- include "flutter-web.selectorLabels" . | nindent 4 }}
   ports:
     - name: http
       port: {{ .Values.service.port }}

@@ -1,5 +1,6 @@
 .env
 .last_built_image
+.deploy-staging/
 VERSION
 dist/
 .DS_Store

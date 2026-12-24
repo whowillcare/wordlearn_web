@@ -7,7 +7,7 @@ global:
 
 image:
   registry: ""
-  repository: library/wordlearn-web
+  repository: library/flutter-web
   tag: v0.1.0
   pullPolicy: IfNotPresent
 
