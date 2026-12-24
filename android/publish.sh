@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Generic Flutter Android Release & Google Play Console Publish Script
-# Loads `.env` (or CLI overrides), auto-detects the target Flutter project &
-# applicationId, bumps pubspec version, runs checks & signed AAB build, and
-# uploads to Google Play Console via play_publish.py.
+# Generic Android Release & Google Play Console Publish Script
+# Supports Flutter, React Native (bare), and Expo projects.
+# Loads `.env` (or CLI overrides), auto-detects the target project, framework &
+# applicationId, bumps version, runs checks & signed AAB build, and uploads to
+# Google Play Console via play_publish.py.
 # ==============================================================================
 
 set -euo pipefail
@@ -13,6 +14,7 @@ PROJECT_ROOT=""
 
 ENV_FILE="${DEPLOY_DIR}/.env"
 CLI_PROJECT_DIR=""
+CLI_FRAMEWORK=""
 CLI_METADATA_DIR=""
 CLI_PRODUCTS_FILE=""
 CLI_TRACK=""
@@ -24,7 +26,7 @@ CLI_GENERATE_SCREENSHOTS=""
 CLI_SYNC_PRODUCTS=""
 PRODUCTS_ONLY=false
 SKIP_TESTS=false
-SKIP_FLUTTER_BUILD=false
+SKIP_BUILD=false
 SKIP_ADMOB=false
 STRICT_ADMOB=false
 CLI_DEPLOY_FIREBASE_RULES=""
@@ -36,11 +38,13 @@ show_usage() {
   cat << EOF
 Usage: $(basename "$0") [options]
 
-Build a signed Android App Bundle (.aab) and publish it to Google Play Console.
+Build a signed Android App Bundle (.aab) from a Flutter, React Native, or Expo
+project and publish it to Google Play Console.
 
 Options:
   --env-file <path>      Path to .env file (default: deploy/android/.env)
-  --project-dir <dir>    Target Flutter project root (default: auto-discover)
+  --project-dir <dir>    Target project root (pubspec.yaml or package.json)
+  --framework <fw>       Override framework: auto | flutter | react-native | expo
   --metadata-dir <dir>   Play Store metadata dir (default: <project>/store_metadata/google_play)
   --products-file <path> Managed IAP catalog JSON (default: <project>/store_metadata/google_play/products.json)
   --track <track>        Play track: internal | alpha | beta | production
@@ -54,8 +58,9 @@ Options:
   --skip-admob           Skip AdMob API resolution & build-time AdMob defines
   --strict-admob         Fail build if AdMob API lookup/create returns an error
   --deploy-firebase-rules Deploy firestore.rules via firebase CLI
-  --skip-tests           Skip flutter analyze and flutter test
-  --skip-flutter-build   Reuse existing build/app/outputs/bundle/release/app-release.aab
+  --skip-tests           Skip analyze/unit tests before build
+  --skip-build           Reuse existing release .aab without building
+  --skip-flutter-build   Legacy alias for --skip-build
   --build-only           Build signed AAB only; do not upload to Play Console
   --validate-only        Upload to Play Console edit and run :validate without committing
   --dry-run              Validate config/signing setup and print resolved release plan
@@ -64,6 +69,7 @@ Options:
 Examples:
   cp deploy/android/.env.example deploy/android/.env && \$EDITOR deploy/android/.env
   ./deploy/android/publish.sh --dry-run
+  ./deploy/android/publish.sh --framework react-native --project-dir ../my-rn-app --dry-run
   ./deploy/android/publish.sh --build-only --bump none
   ./deploy/android/publish.sh --products-only
   ./deploy/android/publish.sh --track internal --status draft --sync-products
@@ -83,6 +89,10 @@ parse_args() {
         ;;
       --project-dir)
         CLI_PROJECT_DIR="$2"
+        shift 2
+        ;;
+      --framework)
+        CLI_FRAMEWORK="$2"
         shift 2
         ;;
       --metadata-dir)
@@ -141,8 +151,8 @@ parse_args() {
         SKIP_TESTS=true
         shift
         ;;
-      --skip-flutter-build)
-        SKIP_FLUTTER_BUILD=true
+      --skip-build|--skip-flutter-build)
+        SKIP_BUILD=true
         shift
         ;;
       --build-only)
@@ -189,18 +199,18 @@ resolve_java_home() {
 }
 
 resolve_project_root() {
-  local configured="${CLI_PROJECT_DIR:-${FLUTTER_PROJECT_DIR:-}}"
+  local configured="${CLI_PROJECT_DIR:-${PROJECT_DIR:-${FLUTTER_PROJECT_DIR:-}}}"
   local cand
   if [[ -n "${configured}" ]]; then
-    if [[ -f "${configured}/pubspec.yaml" ]]; then
+    if [[ -f "${configured}/pubspec.yaml" || -f "${configured}/package.json" ]]; then
       (cd "${configured}" && pwd)
       return 0
     fi
-    if [[ -f "${DEPLOY_DIR}/${configured}/pubspec.yaml" ]]; then
+    if [[ -f "${DEPLOY_DIR}/${configured}/pubspec.yaml" || -f "${DEPLOY_DIR}/${configured}/package.json" ]]; then
       (cd "${DEPLOY_DIR}/${configured}" && pwd)
       return 0
     fi
-    log_err "Configured project dir does not contain pubspec.yaml: ${configured}"
+    log_err "Configured project dir does not contain pubspec.yaml or package.json: ${configured}"
     return 1
   fi
 
@@ -212,26 +222,12 @@ resolve_project_root() {
       (cd "${cand}" && pwd)
       return 0
     fi
+    if [[ -f "${cand}/package.json" && ( -d "${cand}/android" || -f "${cand}/app.json" ) ]]; then
+      (cd "${cand}" && pwd)
+      return 0
+    fi
   done
   return 1
-}
-
-detect_package_name() {
-  local root="$1"
-  python3 -c '
-import os, re, sys
-root = sys.argv[1]
-for rel in ("android/app/build.gradle.kts", "android/app/build.gradle"):
-    path = os.path.join(root, rel)
-    if not os.path.isfile(path):
-        continue
-    text = open(path, "r", encoding="utf-8").read()
-    m = re.search(r"applicationId\s*(?:=|\s)\s*[\"\x27]([A-Za-z0-9_.]+)[\"\x27]", text)
-    if m:
-        print(m.group(1))
-        sys.exit(0)
-sys.exit(1)
-' "${root}"
 }
 
 resolve_path() {
@@ -252,83 +248,6 @@ resolve_path() {
   return 1
 }
 
-read_pubspec_version() {
-  python3 -c '
-import re, sys
-raw = open(sys.argv[1], "r", encoding="utf-8").read()
-m = re.search(r"^version:\s*([0-9]+\.[0-9]+\.[0-9]+)\+([0-9]+)\s*$", raw, re.M)
-assert m, "pubspec.yaml missing standard version: X.Y.Z+N"
-print(f"{m.group(1)}+{m.group(2)}|{m.group(1)}|{m.group(2)}")
-' "${PROJECT_ROOT}/pubspec.yaml"
-}
-
-bump_pubspec_version() {
-  local bump_type="$1"
-  [[ "${bump_type}" == "none" ]] && return 0
-  python3 -c '
-import re, sys
-pubspec, bump_type = sys.argv[1], sys.argv[2]
-raw = open(pubspec, "r", encoding="utf-8").read()
-m = re.search(r"^(version:\s*)([0-9]+)\.([0-9]+)\.([0-9]+)\+([0-9]+)(\s*)$", raw, re.M)
-assert m, "pubspec.yaml missing standard version: X.Y.Z+N"
-major, minor, patch, build = int(m.group(2)), int(m.group(3)), int(m.group(4)), int(m.group(5))
-if bump_type == "major":
-    major, minor, patch, build = major + 1, 0, 0, build + 1
-elif bump_type == "minor":
-    minor, patch, build = minor + 1, 0, build + 1
-elif bump_type == "patch":
-    patch, build = patch + 1, build + 1
-elif bump_type == "build":
-    build += 1
-else:
-    raise SystemExit(f"Unsupported VERSION_BUMP: {bump_type}")
-new_ver = f"{major}.{minor}.{patch}+{build}"
-updated = raw[:m.start()] + f"{m.group(1)}{new_ver}{m.group(6)}" + raw[m.end():]
-with open(pubspec, "w", encoding="utf-8") as handle:
-    handle.write(updated)
-print(new_ver)
-' "${PROJECT_ROOT}/pubspec.yaml" "${bump_type}"
-}
-
-verify_signing_config() {
-  local props_override="$1"
-  local props_file=""
-  if [[ -n "${props_override}" ]]; then
-    if ! props_file="$(resolve_path "${props_override}")"; then
-      log_err "ANDROID_KEYSTORE_PROPERTIES not found: ${props_override}"
-      exit 1
-    fi
-  else
-    props_file="${PROJECT_ROOT}/android/keystore.properties"
-  fi
-
-  if [[ ! -f "${props_file}" ]]; then
-    log_err "Missing signing config at ${props_file}."
-    exit 1
-  fi
-
-  local store_file
-  store_file="$(grep -E '^storeFile=' "${props_file}" | head -n1 | cut -d= -f2- | tr -d '\r' || true)"
-  if [[ -z "${store_file}" ]]; then
-    log_err "keystore.properties does not define storeFile"
-    exit 1
-  fi
-
-  local keystore_dir
-  keystore_dir="$(cd "$(dirname "${props_file}")" && pwd)"
-  if [[ -f "${store_file}" ]]; then
-    :
-  elif [[ -f "${keystore_dir}/${store_file}" ]]; then
-    :
-  elif [[ -f "${PROJECT_ROOT}/android/app/${store_file}" ]]; then
-    :
-  else
-    log_err "Referenced keystore storeFile '${store_file}' not found."
-    exit 1
-  fi
-  echo "${props_file}"
-}
-
 main() {
   parse_args "$@"
 
@@ -341,16 +260,20 @@ main() {
   fi
 
   if ! PROJECT_ROOT="$(resolve_project_root)"; then
-    log_err "Could not locate Flutter project root containing pubspec.yaml. Pass --project-dir or set FLUTTER_PROJECT_DIR in .env."
+    log_err "Could not locate project root containing pubspec.yaml or package.json. Pass --project-dir or set PROJECT_DIR in .env."
     exit 1
   fi
 
-  local pkg_name="${PLAY_PACKAGE_NAME:-}"
+  local project_helper="${DEPLOY_DIR}/scripts/android_project.py"
+  local effective_framework="${CLI_FRAMEWORK:-${APP_FRAMEWORK:-auto}}"
+  local RESOLVED_APP_FRAMEWORK="" RESOLVED_PACKAGE_NAME="" RESOLVED_AAB_PATH=""
+  local RESOLVED_HAS_ANDROID_DIR="false" RESOLVED_HAS_NPM_TEST="false"
+  eval "$(python3 "${project_helper}" detect --project-dir "${PROJECT_ROOT}" --framework "${effective_framework}" --shell-exports)"
+
+  local pkg_name="${PLAY_PACKAGE_NAME:-${RESOLVED_PACKAGE_NAME}}"
   if [[ -z "${pkg_name}" ]]; then
-    if ! pkg_name="$(detect_package_name "${PROJECT_ROOT}")"; then
-      log_err "Could not determine applicationId from android/app/build.gradle(.kts). Set PLAY_PACKAGE_NAME in .env."
-      exit 1
-    fi
+    log_err "Could not determine applicationId from android/app/build.gradle(.kts) or app.json. Set PLAY_PACKAGE_NAME in .env."
+    exit 1
   fi
   local track="${CLI_TRACK:-${PLAY_TRACK:-internal}}"
   local status="${CLI_STATUS:-${PLAY_RELEASE_STATUS:-draft}}"
@@ -377,7 +300,7 @@ main() {
   fi
   local run_tests="${RUN_TESTS:-true}"
   local obfuscate="${OBFUSCATE_DART:-false}"
-  local aab_path="${PROJECT_ROOT}/build/app/outputs/bundle/release/app-release.aab"
+  local aab_path="${ANDROID_AAB_PATH:-${RESOLVED_AAB_PATH}}"
   local admob_script="${DEPLOY_DIR}/scripts/ensure_admob.py"
 
   if resolved_java="$(resolve_java_home)"; then
@@ -419,19 +342,40 @@ main() {
   fi
 
   local props_file
-  props_file="$(verify_signing_config "${ANDROID_KEYSTORE_PROPERTIES:-}")"
+  props_file="$(python3 "${project_helper}" verify-signing --project-dir "${PROJECT_ROOT}" --framework "${RESOLVED_APP_FRAMEWORK}" --props-override "${ANDROID_KEYSTORE_PROPERTIES:-}")"
 
   local ver_info full_ver ver_name ver_code
-  ver_info="$(read_pubspec_version)"
+  ver_info="$(python3 "${project_helper}" read-version --project-dir "${PROJECT_ROOT}" --framework "${RESOLVED_APP_FRAMEWORK}")"
   IFS='|' read -r full_ver ver_name ver_code <<< "${ver_info}"
+
+  local resolved_test_label="<skip (no npm test script)>"
+  if [[ -n "${ANDROID_TEST_CMD:-}" ]]; then
+    resolved_test_label="${ANDROID_TEST_CMD}"
+  elif [[ "${RESOLVED_APP_FRAMEWORK}" == "flutter" ]]; then
+    resolved_test_label="flutter analyze --no-fatal-infos && flutter test"
+  elif [[ "${RESOLVED_HAS_NPM_TEST}" == "true" ]]; then
+    resolved_test_label="npm test -- --watchAll=false"
+  fi
+
+  local resolved_build_label=""
+  if [[ -n "${ANDROID_BUILD_CMD:-}" ]]; then
+    resolved_build_label="${ANDROID_BUILD_CMD}"
+  elif [[ "${RESOLVED_APP_FRAMEWORK}" == "flutter" ]]; then
+    resolved_build_label="flutter build appbundle --release"
+  else
+    resolved_build_label="(cd android && ./gradlew bundleRelease)"
+  fi
 
   if [[ "${DRY_RUN}" == "true" ]]; then
     log_info "Resolved Android Play Release Configuration:"
     log_info "  Project Root  : ${PROJECT_ROOT}"
+    log_info "  Framework     : ${RESOLVED_APP_FRAMEWORK}"
     log_info "  JAVA_HOME     : ${JAVA_HOME:-<unset>}"
     log_info "  Package Name  : ${pkg_name}"
     log_info "  Current Ver   : ${full_ver} (bump: ${bump})"
     log_info "  Keystore Cfg  : ${props_file}"
+    log_info "  Test Cmd      : ${resolved_test_label}"
+    log_info "  Build Cmd     : ${resolved_build_label}"
     log_info "  Track         : ${track} (status: ${status})"
     log_info "  Sync Metadata : ${sync_meta} (${metadata_dir})"
     log_info "  Sync Images   : ${sync_images} (auto-gen: ${generate_screenshots})"
@@ -503,34 +447,86 @@ main() {
   fi
 
   if [[ "${SKIP_TESTS}" != "true" && "${run_tests}" == "true" ]]; then
-    log_info "Running static analysis and Flutter unit/widget tests..."
-    (cd "${PROJECT_ROOT}" && flutter analyze --no-fatal-infos && flutter test)
+    if [[ -n "${ANDROID_TEST_CMD:-}" ]]; then
+      log_info "Running Android tests: ${ANDROID_TEST_CMD}"
+      (cd "${PROJECT_ROOT}" && bash -c "${ANDROID_TEST_CMD}")
+    elif [[ "${RESOLVED_APP_FRAMEWORK}" == "flutter" ]]; then
+      log_info "Running static analysis and Flutter unit/widget tests..."
+      (cd "${PROJECT_ROOT}" && flutter analyze --no-fatal-infos && flutter test)
+    elif [[ "${RESOLVED_HAS_NPM_TEST}" == "true" ]]; then
+      log_info "Running React Native/Expo tests (npm test -- --watchAll=false)..."
+      (cd "${PROJECT_ROOT}" && npm test -- --watchAll=false)
+    else
+      log_info "No test script configured for ${RESOLVED_APP_FRAMEWORK}; skipping tests."
+    fi
   fi
 
-  if [[ "${SKIP_FLUTTER_BUILD}" != "true" ]]; then
+  if [[ "${SKIP_BUILD}" != "true" ]]; then
     if [[ "${bump}" != "none" ]]; then
       local bumped
-      bumped="$(bump_pubspec_version "${bump}")"
-      log_info "Bumped pubspec.yaml version from ${full_ver} to ${bumped}"
-      ver_info="$(read_pubspec_version)"
+      bumped="$(python3 "${project_helper}" bump-version --project-dir "${PROJECT_ROOT}" --framework "${RESOLVED_APP_FRAMEWORK}" --bump "${bump}")"
+      log_info "Bumped ${RESOLVED_APP_FRAMEWORK} version from ${full_ver} to ${bumped}"
+      ver_info="$(python3 "${project_helper}" read-version --project-dir "${PROJECT_ROOT}" --framework "${RESOLVED_APP_FRAMEWORK}")"
       IFS='|' read -r full_ver ver_name ver_code <<< "${ver_info}"
-      log_info "Refreshing packages after pubspec.yaml update..."
-      (cd "${PROJECT_ROOT}" && flutter pub get >/dev/null)
+      if [[ "${RESOLVED_APP_FRAMEWORK}" == "flutter" ]]; then
+        log_info "Refreshing packages after pubspec.yaml update..."
+        (cd "${PROJECT_ROOT}" && flutter pub get >/dev/null)
+      fi
     fi
 
-    local build_args=(build appbundle --release --build-name "${ver_name}" --build-number "${ver_code}")
-    if [[ "${SKIP_ADMOB}" != "true" ]]; then
-      [[ -n "${ADMOB_ANDROID_BANNER_UNIT_ID:-}" ]] && build_args+=(--dart-define="ADMOB_ANDROID_BANNER_UNIT_ID=${ADMOB_ANDROID_BANNER_UNIT_ID}")
-      [[ -n "${ADMOB_ANDROID_INTERSTITIAL_UNIT_ID:-}" ]] && build_args+=(--dart-define="ADMOB_ANDROID_INTERSTITIAL_UNIT_ID=${ADMOB_ANDROID_INTERSTITIAL_UNIT_ID}")
-      [[ -n "${ADMOB_ANDROID_REWARDED_UNIT_ID:-}" ]] && build_args+=(--dart-define="ADMOB_ANDROID_REWARDED_UNIT_ID=${ADMOB_ANDROID_REWARDED_UNIT_ID}")
+    if [[ -n "${ANDROID_BUILD_CMD:-}" ]]; then
+      log_info "Building signed release App Bundle (${full_ver}) via custom ANDROID_BUILD_CMD..."
+      (
+        cd "${PROJECT_ROOT}"
+        if [[ "${SKIP_ADMOB}" != "true" ]]; then
+          for var_name in ADMOB_ANDROID_APP_ID ADMOB_ANDROID_BANNER_UNIT_ID ADMOB_ANDROID_INTERSTITIAL_UNIT_ID ADMOB_ANDROID_REWARDED_UNIT_ID; do
+            var_val="${!var_name:-}"
+            if [[ -n "${var_val}" ]]; then
+              export "${var_name}=${var_val}"
+              export "EXPO_PUBLIC_${var_name}=${var_val}"
+            fi
+          done
+        fi
+        bash -c "${ANDROID_BUILD_CMD}"
+      )
+    elif [[ "${RESOLVED_APP_FRAMEWORK}" == "flutter" ]]; then
+      local build_args=(build appbundle --release --build-name "${ver_name}" --build-number "${ver_code}")
+      if [[ "${SKIP_ADMOB}" != "true" ]]; then
+        [[ -n "${ADMOB_ANDROID_BANNER_UNIT_ID:-}" ]] && build_args+=(--dart-define="ADMOB_ANDROID_BANNER_UNIT_ID=${ADMOB_ANDROID_BANNER_UNIT_ID}")
+        [[ -n "${ADMOB_ANDROID_INTERSTITIAL_UNIT_ID:-}" ]] && build_args+=(--dart-define="ADMOB_ANDROID_INTERSTITIAL_UNIT_ID=${ADMOB_ANDROID_INTERSTITIAL_UNIT_ID}")
+        [[ -n "${ADMOB_ANDROID_REWARDED_UNIT_ID:-}" ]] && build_args+=(--dart-define="ADMOB_ANDROID_REWARDED_UNIT_ID=${ADMOB_ANDROID_REWARDED_UNIT_ID}")
+      fi
+      if [[ "${obfuscate}" == "true" ]]; then
+        build_args+=(--obfuscate "--split-debug-info=${PROJECT_ROOT}/build/app/outputs/symbols")
+      fi
+      log_info "Building signed release App Bundle (${full_ver})..."
+      (cd "${PROJECT_ROOT}" && flutter "${build_args[@]}")
+    else
+      if [[ "${RESOLVED_HAS_ANDROID_DIR}" != "true" ]]; then
+        log_err "android/ directory not found in ${PROJECT_ROOT}. For Expo managed apps, run 'npx expo prebuild --platform android' first or set ANDROID_BUILD_CMD (e.g. EAS local build)."
+        exit 1
+      fi
+      log_info "Building signed ${RESOLVED_APP_FRAMEWORK} App Bundle (${full_ver}) via Gradle..."
+      (
+        cd "${PROJECT_ROOT}/android"
+        if [[ "${SKIP_ADMOB}" != "true" ]]; then
+          for var_name in ADMOB_ANDROID_APP_ID ADMOB_ANDROID_BANNER_UNIT_ID ADMOB_ANDROID_INTERSTITIAL_UNIT_ID ADMOB_ANDROID_REWARDED_UNIT_ID; do
+            var_val="${!var_name:-}"
+            if [[ -n "${var_val}" ]]; then
+              export "${var_name}=${var_val}"
+              export "EXPO_PUBLIC_${var_name}=${var_val}"
+            fi
+          done
+        fi
+        if [[ -x "./gradlew" ]]; then
+          ./gradlew bundleRelease
+        else
+          bash ./gradlew bundleRelease
+        fi
+      )
     fi
-    if [[ "${obfuscate}" == "true" ]]; then
-      build_args+=(--obfuscate "--split-debug-info=${PROJECT_ROOT}/build/app/outputs/symbols")
-    fi
-    log_info "Building signed release App Bundle (${full_ver})..."
-    (cd "${PROJECT_ROOT}" && flutter "${build_args[@]}")
   else
-    log_info "Skipping Flutter build (--skip-flutter-build); reusing ${aab_path}"
+    log_info "Skipping build (--skip-build); reusing ${aab_path}"
   fi
 
   if [[ ! -f "${aab_path}" ]]; then

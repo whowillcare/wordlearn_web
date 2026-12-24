@@ -1,22 +1,22 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ include "flutter-web.fullname" . }}
+  name: {{ include "web-app.fullname" . }}
   labels:
-    {{- include "flutter-web.labels" . | nindent 4 }}
+    {{- include "web-app.labels" . | nindent 4 }}
 spec:
   replicas: {{ .Values.replicaCount }}
   selector:
     matchLabels:
-      {{- include "flutter-web.selectorLabels" . | nindent 6 }}
+      {{- include "web-app.selectorLabels" . | nindent 6 }}
   template:
     metadata:
       labels:
-        {{- include "flutter-web.selectorLabels" . | nindent 8 }}
+        {{- include "web-app.selectorLabels" . | nindent 8 }}
     spec:
       containers:
         - name: {{ .Chart.Name }}
-          image: {{ include "flutter-web.image" . | quote }}
+          image: {{ include "web-app.image" . | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           ports:
             - name: http

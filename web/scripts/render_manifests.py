@@ -3,7 +3,8 @@
 
 Keeps tracked files under deploy/web/ 100% application-independent by deriving
 app name, description, version, image repository, namespace, and Helm release
-from .env overrides and the target Flutter project's pubspec.yaml.
+from .env overrides and the target project's manifest (pubspec.yaml for Flutter,
+package.json / app.json for React Native, Expo, or generic web projects).
 """
 
 from __future__ import annotations
@@ -17,10 +18,17 @@ import shutil
 import sys
 from typing import Any
 
-DEFAULT_DESCRIPTION = "Flutter Web release served via nginx and Cloudflare Tunnel"
+DEFAULT_DESCRIPTION = "Web application release served via nginx and Cloudflare Tunnel"
 DEFAULT_IMAGE_PROJECT = "library"
-DEFAULT_APP_NAME = "flutter-web"
+DEFAULT_APP_NAME = "web-app"
 DEFAULT_VERSION = "0.1.0"
+
+SUPPORTED_FRAMEWORKS = {"flutter", "expo", "react-native", "web"}
+_FRAMEWORK_ALIASES = {
+    "rn": "react-native",
+    "react_native": "react-native",
+    "reactnative": "react-native",
+}
 
 
 def slugify_k8s_name(raw: str) -> str:
@@ -92,24 +100,131 @@ def _clean_version(raw: str) -> str:
     return val
 
 
+def _read_json_file(path: str) -> dict[str, Any]:
+    if not path or not os.path.isfile(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def parse_package_json(package_json_path: str) -> dict[str, str]:
+    """Read name (stripping @scope/), description, and version from package.json."""
+    meta = {"name": "", "description": "", "version": ""}
+    data = _read_json_file(package_json_path)
+    if not data:
+        return meta
+    raw_name = str(data.get("name") or "").strip()
+    if raw_name.startswith("@") and "/" in raw_name:
+        raw_name = raw_name.split("/", 1)[1].strip()
+    meta["name"] = raw_name
+    meta["description"] = str(data.get("description") or "").strip()
+    meta["version"] = str(data.get("version") or "").strip()
+    return meta
+
+
+def parse_expo_app_json(app_json_path: str) -> dict[str, str]:
+    """Read app metadata from Expo or bare React Native app.json."""
+    meta = {"slug": "", "name": "", "description": "", "version": ""}
+    data = _read_json_file(app_json_path)
+    if not data:
+        return meta
+    expo = data.get("expo")
+    if isinstance(expo, dict):
+        meta["slug"] = str(expo.get("slug") or "").strip()
+        meta["name"] = str(expo.get("name") or "").strip()
+        meta["description"] = str(expo.get("description") or "").strip()
+        meta["version"] = str(expo.get("version") or "").strip()
+    else:
+        meta["name"] = str(data.get("name") or data.get("displayName") or "").strip()
+        meta["description"] = str(data.get("description") or "").strip()
+    return meta
+
+
+def detect_framework(project_dir: str, explicit: str = "") -> str:
+    """Detect project framework: flutter, expo, react-native, or web."""
+    raw = explicit.strip().lower()
+    if raw and raw != "auto":
+        normalized = _FRAMEWORK_ALIASES.get(raw, raw)
+        if normalized not in SUPPORTED_FRAMEWORKS:
+            allowed = ", ".join(sorted(SUPPORTED_FRAMEWORKS | {"auto"}))
+            raise ValueError(f"Unsupported APP_FRAMEWORK '{explicit}'. Allowed: {allowed}")
+        return normalized
+
+    if not project_dir:
+        return "web"
+
+    if os.path.isfile(os.path.join(project_dir, "pubspec.yaml")):
+        return "flutter"
+
+    pkg_data = _read_json_file(os.path.join(project_dir, "package.json"))
+    app_data = _read_json_file(os.path.join(project_dir, "app.json"))
+    deps: dict[str, Any] = {}
+    if isinstance(pkg_data.get("dependencies"), dict):
+        deps.update(pkg_data["dependencies"])
+    if isinstance(pkg_data.get("devDependencies"), dict):
+        deps.update(pkg_data["devDependencies"])
+
+    if "expo" in deps or isinstance(app_data.get("expo"), dict):
+        return "expo"
+    if "react-native" in deps:
+        return "react-native"
+    return "web"
+
+
 def resolve_app_metadata(
     *,
-    flutter_dir: str,
+    project_dir: str = "",
+    flutter_dir: str = "",
     env: dict[str, str],
     cli_namespace: str = "",
     cli_hostname: str = "",
     version_file: str = "",
+    framework: str = "",
 ) -> dict[str, str]:
-    pubspec = parse_pubspec(os.path.join(flutter_dir, "pubspec.yaml")) if flutter_dir else {}
-
-    raw_name = env.get("APP_NAME", "").strip() or pubspec.get("name", "").strip() or DEFAULT_APP_NAME
-    app_name = slugify_k8s_name(raw_name)
-
-    app_description = (
-        env.get("APP_DESCRIPTION", "").strip()
-        or pubspec.get("description", "").strip()
-        or DEFAULT_DESCRIPTION
+    effective_dir = project_dir or flutter_dir
+    app_framework = detect_framework(
+        effective_dir,
+        explicit=framework or env.get("APP_FRAMEWORK", ""),
     )
+
+    if app_framework == "flutter":
+        pubspec = parse_pubspec(os.path.join(effective_dir, "pubspec.yaml")) if effective_dir else {}
+        raw_name = (
+            env.get("APP_NAME", "").strip()
+            or pubspec.get("name", "").strip()
+            or DEFAULT_APP_NAME
+        )
+        app_description = (
+            env.get("APP_DESCRIPTION", "").strip()
+            or pubspec.get("description", "").strip()
+            or DEFAULT_DESCRIPTION
+        )
+        manifest_version = _clean_version(pubspec.get("version", ""))
+    else:
+        pkg = parse_package_json(os.path.join(effective_dir, "package.json")) if effective_dir else {}
+        app_json = parse_expo_app_json(os.path.join(effective_dir, "app.json")) if effective_dir else {}
+        raw_name = (
+            env.get("APP_NAME", "").strip()
+            or app_json.get("slug", "").strip()
+            or pkg.get("name", "").strip()
+            or app_json.get("name", "").strip()
+            or DEFAULT_APP_NAME
+        )
+        app_description = (
+            env.get("APP_DESCRIPTION", "").strip()
+            or pkg.get("description", "").strip()
+            or app_json.get("description", "").strip()
+            or DEFAULT_DESCRIPTION
+        )
+        manifest_version = _clean_version(pkg.get("version", "")) or _clean_version(
+            app_json.get("version", "")
+        )
+
+    app_name = slugify_k8s_name(raw_name)
 
     version_from_file = ""
     if version_file and os.path.isfile(version_file):
@@ -118,7 +233,7 @@ def resolve_app_metadata(
                 version_from_file = handle.read().strip()
         except OSError:
             version_from_file = ""
-    raw_version = version_from_file or _clean_version(pubspec.get("version", "")) or DEFAULT_VERSION
+    raw_version = version_from_file or manifest_version or DEFAULT_VERSION
     chart_version = raw_version.lstrip("vV") or DEFAULT_VERSION
     image_tag = raw_version if raw_version.startswith(("v", "V")) else f"v{raw_version}"
 
@@ -134,6 +249,7 @@ def resolve_app_metadata(
 
     return {
         "app_name": app_name,
+        "app_framework": app_framework,
         "app_description": app_description,
         "app_version": raw_version,
         "chart_version": chart_version,
@@ -261,7 +377,17 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--web-dir", required=True, help="Path to deploy/web template dir")
     parser.add_argument("--staging-dir", required=True, help="Path to output staging dir")
-    parser.add_argument("--flutter-dir", default="", help="Path to target Flutter project root")
+    parser.add_argument("--project-dir", default="", help="Path to target project root")
+    parser.add_argument(
+        "--flutter-dir",
+        default="",
+        help="Legacy alias for --project-dir",
+    )
+    parser.add_argument(
+        "--framework",
+        default="",
+        help="Optional framework override: auto | flutter | expo | react-native | web",
+    )
     parser.add_argument("--env-file", default="", help="Path to deploy/web/.env")
     parser.add_argument("--namespace", default="", help="Optional CLI namespace override")
     parser.add_argument("--hostname", default="", help="Optional CLI hostname override")
@@ -279,6 +405,7 @@ def main(argv: list[str] | None = None) -> int:
     for key in (
         "APP_NAME",
         "APP_DESCRIPTION",
+        "APP_FRAMEWORK",
         "IMAGE_PROJECT",
         "IMAGE_NAME",
         "HELM_RELEASE",
@@ -289,11 +416,13 @@ def main(argv: list[str] | None = None) -> int:
             env[key] = val
 
     meta = resolve_app_metadata(
+        project_dir=args.project_dir,
         flutter_dir=args.flutter_dir,
         env=env,
         cli_namespace=args.namespace,
         cli_hostname=args.hostname,
         version_file=args.version_file,
+        framework=args.framework,
     )
     result = render_staging_dir(
         web_dir=args.web_dir,
@@ -305,6 +434,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.shell_exports:
         for key, out_key in (
             ("app_name", "RESOLVED_APP_NAME"),
+            ("app_framework", "RESOLVED_APP_FRAMEWORK"),
             ("app_description", "RESOLVED_APP_DESCRIPTION"),
             ("app_version", "RESOLVED_APP_VERSION"),
             ("image_project", "RESOLVED_IMAGE_PROJECT"),

@@ -7,7 +7,7 @@ global:
 
 image:
   registry: ""
-  repository: library/flutter-web
+  repository: library/web-app
   tag: v0.1.0
   pullPolicy: IfNotPresent
 

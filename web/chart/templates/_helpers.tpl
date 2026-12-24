@@ -1,8 +1,8 @@
-{{- define "flutter-web.name" -}}
+{{- define "web-app.name" -}}
 {{- default .Chart.Name .Values.nameOverride | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
 
-{{- define "flutter-web.fullname" -}}
+{{- define "web-app.fullname" -}}
 {{- if .Values.fullnameOverride -}}
 {{- .Values.fullnameOverride | trunc 63 | trimSuffix "-" -}}
 {{- else -}}
@@ -10,19 +10,19 @@
 {{- end -}}
 {{- end -}}
 
-{{- define "flutter-web.labels" -}}
-app.kubernetes.io/name: {{ include "flutter-web.name" . }}
+{{- define "web-app.labels" -}}
+app.kubernetes.io/name: {{ include "web-app.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}
 app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- end -}}
 
-{{- define "flutter-web.selectorLabels" -}}
-app.kubernetes.io/name: {{ include "flutter-web.name" . }}
+{{- define "web-app.selectorLabels" -}}
+app.kubernetes.io/name: {{ include "web-app.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
 
-{{- define "flutter-web.image" -}}
+{{- define "web-app.image" -}}
 {{- $registry := .Values.image.registry | default ((.Values.global).imageRegistry | default "") -}}
 {{- if and $registry (not (hasPrefix (printf "%s/" $registry) .Values.image.repository)) -}}
 {{- printf "%s/%s:%s" $registry .Values.image.repository .Values.image.tag -}}

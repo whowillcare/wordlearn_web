@@ -437,6 +437,34 @@ def collect_branding_info(
                                 break
             except Exception:
                 pass
+    if app_name == "My App":
+        app_json_path = os.path.join(project_root, "app.json")
+        if os.path.isfile(app_json_path):
+            try:
+                with open(app_json_path, "r", encoding="utf-8") as handle:
+                    app_cfg = json.load(handle)
+                expo_cfg = app_cfg.get("expo") if isinstance(app_cfg.get("expo"), dict) else {}
+                cand_name = str(
+                    expo_cfg.get("name")
+                    or app_cfg.get("displayName")
+                    or app_cfg.get("name")
+                    or ""
+                ).strip()
+                if cand_name:
+                    app_name = cand_name
+            except Exception:
+                pass
+    if app_name == "My App":
+        pkg_json_path = os.path.join(project_root, "package.json")
+        if os.path.isfile(pkg_json_path):
+            try:
+                with open(pkg_json_path, "r", encoding="utf-8") as handle:
+                    pkg_cfg = json.load(handle)
+                cand_name = str(pkg_cfg.get("name") or "").strip()
+                if cand_name:
+                    app_name = cand_name
+            except Exception:
+                pass
 
     web_env = _read_env_file_simple(web_env_path)
     android_env = _read_env_file_simple(android_env_path)

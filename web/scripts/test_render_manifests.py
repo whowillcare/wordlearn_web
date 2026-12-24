@@ -106,11 +106,57 @@ class RenderManifestsTests(unittest.TestCase):
                 cli_hostname="play.example.com",
             )
             self.assertEqual(meta["app_name"], "custom-app")
+            self.assertEqual(meta["app_framework"], "flutter")
             self.assertEqual(meta["app_description"], "Custom Web App")
             self.assertEqual(meta["image_repository"], "apps/custom-img")
             self.assertEqual(meta["helm_release"], "custom-rel")
             self.assertEqual(meta["namespace"], "cli-ns")
             self.assertEqual(meta["tunnel_hostname"], "play.example.com")
+
+    def test_detects_expo_and_reads_package_and_app_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            app_dir = os.path.join(tmp, "expo_app")
+            os.makedirs(app_dir, exist_ok=True)
+            with open(os.path.join(app_dir, "package.json"), "w", encoding="utf-8") as f:
+                f.write(
+                    '{"name": "@acme/expo-pkg", "version": "2.4.0", '
+                    '"description": "Expo web app", "dependencies": {"expo": "~52.0.0"}}\n'
+                )
+            with open(os.path.join(app_dir, "app.json"), "w", encoding="utf-8") as f:
+                f.write(
+                    '{"expo": {"name": "My Expo", "slug": "my-expo-slug", '
+                    '"version": "2.3.0", "description": "Fallback desc"}}\n'
+                )
+
+            meta = render_manifests.resolve_app_metadata(project_dir=app_dir, env={})
+            self.assertEqual(meta["app_framework"], "expo")
+            self.assertEqual(meta["app_name"], "my-expo-slug")
+            self.assertEqual(meta["app_description"], "Expo web app")
+            self.assertEqual(meta["chart_version"], "2.4.0")
+            self.assertEqual(meta["image_tag"], "v2.4.0")
+
+    def test_detects_bare_react_native_and_strips_npm_scope(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            app_dir = os.path.join(tmp, "rn_app")
+            os.makedirs(app_dir, exist_ok=True)
+            with open(os.path.join(app_dir, "package.json"), "w", encoding="utf-8") as f:
+                f.write(
+                    '{"name": "@org/rn_sample_app", "version": "0.8.1", '
+                    '"dependencies": {"react-native": "0.76.0"}}\n'
+                )
+
+            meta = render_manifests.resolve_app_metadata(project_dir=app_dir, env={})
+            self.assertEqual(meta["app_framework"], "react-native")
+            self.assertEqual(meta["app_name"], "rn-sample-app")
+            self.assertEqual(meta["chart_version"], "0.8.1")
+
+            # Explicit framework alias override ("rn" -> "react-native")
+            self.assertEqual(
+                render_manifests.detect_framework(app_dir, explicit="rn"),
+                "react-native",
+            )
+            with self.assertRaises(ValueError):
+                render_manifests.detect_framework(app_dir, explicit="invalid-fw")
 
 
 if __name__ == "__main__":

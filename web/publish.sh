@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Generic Flutter Web Release & Kubernetes Publish Script
-# Uses `.env` (or CLI overrides) and parent `pubspec.yaml` metadata, renders
-# app-specific Helm Chart.yaml / values.yaml / package.yaml into a gitignored
-# staging directory, and delegates build/Helm/Cloudflare Tunnel rollout to
-# `k8s-ctl` from the sibling k8s platform repository.
+# Generic Web Release & Kubernetes Publish Script
+# Supports Flutter Web, Expo Web, React Native Web, and generic JS web projects.
+# Uses `.env` (or CLI overrides) and parent project metadata (`pubspec.yaml` or
+# `package.json` / `app.json`), renders app-specific Helm Chart.yaml / values.yaml
+# / package.yaml into a gitignored staging directory, and delegates build/Helm/
+# Cloudflare Tunnel rollout to `k8s-ctl` from the sibling k8s platform repository.
 # ==============================================================================
 
 set -euo pipefail
@@ -12,11 +13,13 @@ set -euo pipefail
 SUBMODULE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 ENV_FILE="${SUBMODULE_DIR}/.env"
+CLI_PROJECT_DIR=""
+CLI_FRAMEWORK=""
 CLI_URL=""
 CLI_K8S_DIR=""
 CLI_NAMESPACE=""
 CLI_BASE_HREF=""
-SKIP_FLUTTER_BUILD=false
+SKIP_BUILD=false
 BUILD_ONLY=false
 DISABLE_TUNNEL=false
 SKIP_ADS=false
@@ -28,17 +31,21 @@ show_usage() {
   cat << EOF
 Usage: $(basename "$0") [options]
 
-Build a Flutter project for Web, prepare ./dist, render app-specific Helm and
-k8s-ctl manifests from .env + pubspec.yaml, rewrite SEO canonical URLs to match
-WEB_URL, and publish to Kubernetes via k8s-ctl (Helm + Cloudflare Tunnel).
+Build a Flutter, Expo, React Native, or JS project for Web, prepare ./dist,
+render app-specific Helm and k8s-ctl manifests from .env + project metadata,
+rewrite SEO canonical URLs to match WEB_URL, and publish to Kubernetes via
+k8s-ctl (Helm + Cloudflare Tunnel).
 
 Options:
   --env-file <path>      Path to .env file (default: ./deploy/web/.env or ./.env)
+  --project-dir <dir>    Target project root containing pubspec.yaml or package.json
+  --framework <fw>       Override framework: auto | flutter | expo | react-native | web
   --url, --hostname <u>  Override WEB_URL (e.g. https://app.yourdomain.com)
   --k8s-dir <dir>        Override k8s repo path containing bin/k8s-ctl
-  -n, --namespace <ns>   Override target Kubernetes namespace (default: APP_NAME or pubspec name)
-  --base-href <path>     Override Flutter --base-href (default: /)
-  --skip-flutter-build   Reuse existing <flutter>/build/web without running flutter build
+  -n, --namespace <ns>   Override target Kubernetes namespace (default: APP_NAME or manifest name)
+  --base-href <path>     Override base href / public URL (default: /)
+  --skip-build           Reuse existing build output without running build command
+  --skip-flutter-build   Legacy alias for --skip-build
   --build-only           Prepare ./dist only; do not invoke k8s-ctl deploy
   --no-tunnel            Deploy without Cloudflare Tunnel exposure (ClusterIP only)
   --skip-ads             Skip AdSense ad-unit provisioning and HTML/ads.txt injection
@@ -51,7 +58,8 @@ Examples:
   cp .env.example .env && \$EDITOR .env
   ./publish.sh --dry-run
   ./publish.sh --url https://app.yourdomain.com
-  ./publish.sh --skip-flutter-build --build-only --url https://app.example.com
+  ./publish.sh --skip-build --build-only --url https://app.example.com
+  ./publish.sh --framework expo --project-dir ../my-expo-app --dry-run
   ./publish.sh --undeploy
 EOF
 }
@@ -64,6 +72,14 @@ parse_args() {
     case "$1" in
       --env-file)
         ENV_FILE="$2"
+        shift 2
+        ;;
+      --project-dir)
+        CLI_PROJECT_DIR="$2"
+        shift 2
+        ;;
+      --framework)
+        CLI_FRAMEWORK="$2"
         shift 2
         ;;
       --url|--hostname)
@@ -82,8 +98,8 @@ parse_args() {
         CLI_BASE_HREF="$2"
         shift 2
         ;;
-      --skip-flutter-build)
-        SKIP_FLUTTER_BUILD=true
+      --skip-build|--skip-flutter-build)
+        SKIP_BUILD=true
         shift
         ;;
       --build-only)
@@ -143,12 +159,12 @@ resolve_path_candidate() {
   return 1
 }
 
-resolve_flutter_dir() {
-  local configured="${FLUTTER_PROJECT_DIR:-}"
+resolve_project_dir() {
+  local configured="${CLI_PROJECT_DIR:-${PROJECT_DIR:-${FLUTTER_PROJECT_DIR:-}}}"
   local cand
   if [[ -n "${configured}" ]]; then
     cand="$(resolve_path_candidate "${configured}" "${SUBMODULE_DIR}" "${PWD}" || true)"
-    if [[ -n "${cand}" && -f "${cand}/pubspec.yaml" ]]; then
+    if [[ -n "${cand}" && ( -f "${cand}/pubspec.yaml" || -f "${cand}/package.json" ) ]]; then
       echo "${cand}"
       return 0
     fi
@@ -158,12 +174,76 @@ resolve_flutter_dir() {
     "${SUBMODULE_DIR}/.." \
     "${PWD}" \
     "${PWD}/flutter"; do
-    if [[ -f "${cand}/pubspec.yaml" ]]; then
+    if [[ -f "${cand}/pubspec.yaml" || -f "${cand}/package.json" ]]; then
       (cd "${cand}" && pwd)
       return 0
     fi
   done
   return 1
+}
+
+resolve_web_build_dir() {
+  local project_dir="$1"
+  local framework="$2"
+  local override="${3:-}"
+  if [[ -n "${override}" ]]; then
+    if [[ "${override}" = /* ]]; then
+      echo "${override}"
+    else
+      echo "${project_dir}/${override}"
+    fi
+    return 0
+  fi
+  if [[ "${framework}" == "flutter" ]]; then
+    echo "${project_dir}/build/web"
+    return 0
+  fi
+  local candidates=()
+  if [[ "${framework}" == "expo" ]]; then
+    candidates=("dist" "web-build")
+  else
+    candidates=("dist" "web-build" "build" "out")
+  fi
+  local rel
+  for rel in "${candidates[@]}"; do
+    if [[ -d "${project_dir}/${rel}" && -f "${project_dir}/${rel}/index.html" ]]; then
+      echo "${project_dir}/${rel}"
+      return 0
+    fi
+  done
+  echo "${project_dir}/dist"
+}
+
+resolve_js_web_build_cmd() {
+  local project_dir="$1"
+  local framework="$2"
+  local override="${3:-}"
+  if [[ -n "${override}" ]]; then
+    echo "${override}"
+    return 0
+  fi
+  [[ -z "${project_dir}" ]] && return 0
+  python3 -c '
+import json, os, sys
+project_dir, framework = sys.argv[1], sys.argv[2]
+pkg_path = os.path.join(project_dir, "package.json")
+scripts = {}
+if os.path.isfile(pkg_path):
+    try:
+        data = json.load(open(pkg_path, "r", encoding="utf-8"))
+        if isinstance(data.get("scripts"), dict):
+            scripts = data["scripts"]
+    except Exception:
+        pass
+if "build:web" in scripts:
+    print("npm run build:web")
+elif "web:build" in scripts:
+    print("npm run web:build")
+elif framework == "expo":
+    print("npx expo export --platform web")
+elif "build" in scripts:
+    print("npm run build")
+' "${project_dir}" "${framework}"
 }
 
 resolve_k8s_dir() {
@@ -225,13 +305,13 @@ print(f"{host}|{origin}|{base_href}")
 ' "${raw_url}" "${explicit_base_href}"
 }
 
-sync_dist_from_flutter() {
+sync_dist_from_project() {
   local build_web_dir="$1"
   local exclude_csv="${2:-}"
   local dist_dir="${SUBMODULE_DIR}/dist"
 
   if [[ ! -d "${build_web_dir}" || ! -f "${build_web_dir}/index.html" ]]; then
-    log_err "Flutter web build output not found at ${build_web_dir}. Run without --skip-flutter-build first."
+    log_err "Web build output not found at ${build_web_dir}. Run without --skip-build first (or set WEB_BUILD_DIR)."
     exit 1
   fi
 
@@ -321,21 +401,21 @@ main() {
   IFS='|' read -r web_hostname web_origin base_href <<< "${parsed}"
   base_href="${base_href:-/}"
 
-  local flutter_dir=""
-  flutter_dir="$(resolve_flutter_dir || true)"
+  local project_dir=""
+  project_dir="$(resolve_project_dir || true)"
 
-  if [[ -z "${flutter_dir}" && "${DRY_RUN}" != "true" && "${UNDEPLOY}" != "true" ]]; then
-    log_err "Could not locate Flutter project directory (pubspec.yaml). Set FLUTTER_PROJECT_DIR in .env."
+  if [[ -z "${project_dir}" && "${DRY_RUN}" != "true" && "${UNDEPLOY}" != "true" ]]; then
+    log_err "Could not locate project directory (pubspec.yaml or package.json). Set PROJECT_DIR in .env or pass --project-dir."
     exit 1
   fi
 
-  local version_file="${WEB_VERSION_FILE:-${flutter_dir}/VERSION}"
+  local version_file="${WEB_VERSION_FILE:-${project_dir}/VERSION}"
   local staging_dir="${SUBMODULE_DIR}/.deploy-staging"
   local render_script="${SUBMODULE_DIR}/scripts/render_manifests.py"
 
   local k8s_dir="" k8s_ctl=""
   if [[ "${BUILD_ONLY}" != "true" ]]; then
-    if ! k8s_dir="$(resolve_k8s_dir "${flutter_dir}")"; then
+    if ! k8s_dir="$(resolve_k8s_dir "${project_dir}")"; then
       log_err "Could not locate k8s repository containing bin/k8s-ctl. Set K8S_DIR in .env or pass --k8s-dir."
       exit 1
     fi
@@ -356,25 +436,32 @@ main() {
     fi
   fi
 
+  local effective_framework="${CLI_FRAMEWORK:-${APP_FRAMEWORK:-}}"
+
   # Render app-specific Helm chart & package.yaml into gitignored staging directory
   local render_args=(
     --web-dir "${SUBMODULE_DIR}"
     --staging-dir "${staging_dir}"
-    --flutter-dir "${flutter_dir}"
+    --project-dir "${project_dir}"
     --env-file "${ENV_FILE}"
     --version-file "${version_file}"
     --shell-exports
   )
+  [[ -n "${effective_framework}" ]] && render_args+=(--framework "${effective_framework}")
   [[ -n "${CLI_NAMESPACE}" ]] && render_args+=(--namespace "${CLI_NAMESPACE}")
   [[ -n "${web_hostname}" ]] && render_args+=(--hostname "${web_hostname}")
 
-  local RESOLVED_APP_NAME="" RESOLVED_APP_DESCRIPTION="" RESOLVED_APP_VERSION=""
+  local RESOLVED_APP_NAME="" RESOLVED_APP_FRAMEWORK="" RESOLVED_APP_DESCRIPTION="" RESOLVED_APP_VERSION=""
   local RESOLVED_IMAGE_PROJECT="" RESOLVED_IMAGE_NAME="" RESOLVED_IMAGE_REPOSITORY=""
   local RESOLVED_HELM_RELEASE="" RESOLVED_K8S_NAMESPACE="" RESOLVED_TUNNEL_HOSTNAME=""
   eval "$(python3 "${render_script}" "${render_args[@]}")"
 
   local k8s_namespace="${RESOLVED_K8S_NAMESPACE}"
   local helm_release="${RESOLVED_HELM_RELEASE}"
+  local js_build_cmd=""
+  if [[ "${RESOLVED_APP_FRAMEWORK}" != "flutter" ]]; then
+    js_build_cmd="$(resolve_js_web_build_cmd "${project_dir}" "${RESOLVED_APP_FRAMEWORK}" "${WEB_BUILD_CMD:-}")"
+  fi
 
   if [[ "${UNDEPLOY}" == "true" ]]; then
     local undeploy_args=("${staging_dir}" --namespace "${k8s_namespace}")
@@ -414,36 +501,82 @@ main() {
   fi
 
   if [[ "${DRY_RUN}" != "true" ]]; then
-    if [[ "${SKIP_FLUTTER_BUILD}" != "true" ]]; then
-      if ! command -v flutter >/dev/null 2>&1; then
-        log_err "flutter command not found on PATH."
-        exit 1
+    local web_build_dir=""
+    if [[ "${SKIP_BUILD}" != "true" ]]; then
+      if [[ "${RESOLVED_APP_FRAMEWORK}" == "flutter" ]]; then
+        if ! command -v flutter >/dev/null 2>&1; then
+          log_err "flutter command not found on PATH."
+          exit 1
+        fi
+        local flutter_args=(build web --release --base-href "${base_href}")
+        if [[ "${SKIP_ADS}" != "true" ]]; then
+          [[ -n "${ADSENSE_CLIENT_ID:-}" ]] && flutter_args+=(--dart-define="ADSENSE_CLIENT_ID=${ADSENSE_CLIENT_ID}")
+          [[ -n "${ADSENSE_BANNER_SLOT:-}" ]] && flutter_args+=(--dart-define="ADSENSE_BANNER_SLOT=${ADSENSE_BANNER_SLOT}")
+          [[ -n "${ADSENSE_DETAIL_SLOT:-}" ]] && flutter_args+=(--dart-define="ADSENSE_DETAIL_SLOT=${ADSENSE_DETAIL_SLOT}")
+          [[ -n "${ADSENSE_TEST_MODE:-}" ]] && flutter_args+=(--dart-define="ADSENSE_TEST_MODE=${ADSENSE_TEST_MODE}")
+        fi
+        [[ -n "${FIREBASE_WEB_API_KEY:-}" ]] && flutter_args+=(--dart-define="FIREBASE_WEB_API_KEY=${FIREBASE_WEB_API_KEY}")
+        [[ -n "${FIREBASE_WEB_AUTH_DOMAIN:-}" ]] && flutter_args+=(--dart-define="FIREBASE_WEB_AUTH_DOMAIN=${FIREBASE_WEB_AUTH_DOMAIN}")
+        [[ -n "${FIREBASE_WEB_PROJECT_ID:-}" ]] && flutter_args+=(--dart-define="FIREBASE_WEB_PROJECT_ID=${FIREBASE_WEB_PROJECT_ID}")
+        [[ -n "${FIREBASE_WEB_STORAGE_BUCKET:-}" ]] && flutter_args+=(--dart-define="FIREBASE_WEB_STORAGE_BUCKET=${FIREBASE_WEB_STORAGE_BUCKET}")
+        [[ -n "${FIREBASE_WEB_MESSAGING_SENDER_ID:-}" ]] && flutter_args+=(--dart-define="FIREBASE_WEB_MESSAGING_SENDER_ID=${FIREBASE_WEB_MESSAGING_SENDER_ID}")
+        [[ -n "${FIREBASE_WEB_APP_ID:-}" ]] && flutter_args+=(--dart-define="FIREBASE_WEB_APP_ID=${FIREBASE_WEB_APP_ID}")
+        [[ -n "${FIREBASE_WEB_MEASUREMENT_ID:-}" ]] && flutter_args+=(--dart-define="FIREBASE_WEB_MEASUREMENT_ID=${FIREBASE_WEB_MEASUREMENT_ID}")
+        log_info "Building Flutter web release in ${project_dir} (--base-href ${base_href})..."
+        (cd "${project_dir}" && flutter "${flutter_args[@]}")
+      else
+        if [[ -z "${js_build_cmd}" ]]; then
+          log_err "Could not determine web build command for framework '${RESOLVED_APP_FRAMEWORK}'. Set WEB_BUILD_CMD in ${ENV_FILE}."
+          exit 1
+        fi
+        log_info "Building ${RESOLVED_APP_FRAMEWORK} web release in ${project_dir}: ${js_build_cmd}"
+        (
+          cd "${project_dir}"
+          if [[ "${base_href}" != "/" ]]; then
+            export PUBLIC_URL="${base_href}"
+          fi
+          local var_name var_val
+          if [[ "${SKIP_ADS}" != "true" ]]; then
+            for var_name in ADSENSE_CLIENT_ID ADSENSE_BANNER_SLOT ADSENSE_DETAIL_SLOT ADSENSE_TEST_MODE; do
+              var_val="${!var_name:-}"
+              if [[ -n "${var_val}" ]]; then
+                export "${var_name}=${var_val}"
+                export "EXPO_PUBLIC_${var_name}=${var_val}"
+                export "REACT_APP_${var_name}=${var_val}"
+                export "VITE_${var_name}=${var_val}"
+              fi
+            done
+          fi
+          for var_name in \
+            FIREBASE_WEB_API_KEY \
+            FIREBASE_WEB_AUTH_DOMAIN \
+            FIREBASE_WEB_PROJECT_ID \
+            FIREBASE_WEB_STORAGE_BUCKET \
+            FIREBASE_WEB_MESSAGING_SENDER_ID \
+            FIREBASE_WEB_APP_ID \
+            FIREBASE_WEB_MEASUREMENT_ID; do
+            var_val="${!var_name:-}"
+            if [[ -n "${var_val}" ]]; then
+              export "${var_name}=${var_val}"
+              export "EXPO_PUBLIC_${var_name}=${var_val}"
+              export "REACT_APP_${var_name}=${var_val}"
+              export "VITE_${var_name}=${var_val}"
+            fi
+          done
+          bash -c "${js_build_cmd}"
+        )
       fi
-      local flutter_args=(build web --release --base-href "${base_href}")
-      if [[ "${SKIP_ADS}" != "true" ]]; then
-        [[ -n "${ADSENSE_CLIENT_ID:-}" ]] && flutter_args+=(--dart-define="ADSENSE_CLIENT_ID=${ADSENSE_CLIENT_ID}")
-        [[ -n "${ADSENSE_BANNER_SLOT:-}" ]] && flutter_args+=(--dart-define="ADSENSE_BANNER_SLOT=${ADSENSE_BANNER_SLOT}")
-        [[ -n "${ADSENSE_DETAIL_SLOT:-}" ]] && flutter_args+=(--dart-define="ADSENSE_DETAIL_SLOT=${ADSENSE_DETAIL_SLOT}")
-        [[ -n "${ADSENSE_TEST_MODE:-}" ]] && flutter_args+=(--dart-define="ADSENSE_TEST_MODE=${ADSENSE_TEST_MODE}")
-      fi
-      [[ -n "${FIREBASE_WEB_API_KEY:-}" ]] && flutter_args+=(--dart-define="FIREBASE_WEB_API_KEY=${FIREBASE_WEB_API_KEY}")
-      [[ -n "${FIREBASE_WEB_AUTH_DOMAIN:-}" ]] && flutter_args+=(--dart-define="FIREBASE_WEB_AUTH_DOMAIN=${FIREBASE_WEB_AUTH_DOMAIN}")
-      [[ -n "${FIREBASE_WEB_PROJECT_ID:-}" ]] && flutter_args+=(--dart-define="FIREBASE_WEB_PROJECT_ID=${FIREBASE_WEB_PROJECT_ID}")
-      [[ -n "${FIREBASE_WEB_STORAGE_BUCKET:-}" ]] && flutter_args+=(--dart-define="FIREBASE_WEB_STORAGE_BUCKET=${FIREBASE_WEB_STORAGE_BUCKET}")
-      [[ -n "${FIREBASE_WEB_MESSAGING_SENDER_ID:-}" ]] && flutter_args+=(--dart-define="FIREBASE_WEB_MESSAGING_SENDER_ID=${FIREBASE_WEB_MESSAGING_SENDER_ID}")
-      [[ -n "${FIREBASE_WEB_APP_ID:-}" ]] && flutter_args+=(--dart-define="FIREBASE_WEB_APP_ID=${FIREBASE_WEB_APP_ID}")
-      [[ -n "${FIREBASE_WEB_MEASUREMENT_ID:-}" ]] && flutter_args+=(--dart-define="FIREBASE_WEB_MEASUREMENT_ID=${FIREBASE_WEB_MEASUREMENT_ID}")
-      log_info "Building Flutter web release in ${flutter_dir} (--base-href ${base_href})..."
-      (cd "${flutter_dir}" && flutter "${flutter_args[@]}")
     else
-      log_info "Skipping Flutter build (--skip-flutter-build); reusing ${flutter_dir}/build/web"
-      if [[ "${firebase_has_overrides}" == "true" ]]; then
-        log_info "Note: --skip-flutter-build is active; FIREBASE_WEB_* --dart-define overrides require a Flutter build to update main.dart.js (dist/firebase-messaging-sw.js will still be updated)."
+      web_build_dir="$(resolve_web_build_dir "${project_dir}" "${RESOLVED_APP_FRAMEWORK}" "${WEB_BUILD_DIR:-}")"
+      log_info "Skipping build (--skip-build); reusing ${web_build_dir}"
+      if [[ "${RESOLVED_APP_FRAMEWORK}" == "flutter" && "${firebase_has_overrides}" == "true" ]]; then
+        log_info "Note: --skip-build is active; FIREBASE_WEB_* --dart-define overrides require a Flutter build to update main.dart.js (dist/firebase-messaging-sw.js will still be updated)."
       fi
     fi
 
-    log_info "Syncing web artifacts into ${SUBMODULE_DIR}/dist..."
-    sync_dist_from_flutter "${flutter_dir}/build/web" "${WEB_EXCLUDE_ASSETS:-}"
+    web_build_dir="$(resolve_web_build_dir "${project_dir}" "${RESOLVED_APP_FRAMEWORK}" "${WEB_BUILD_DIR:-}")"
+    log_info "Syncing web artifacts from ${web_build_dir} into ${SUBMODULE_DIR}/dist..."
+    sync_dist_from_project "${web_build_dir}" "${WEB_EXCLUDE_ASSETS:-}"
     if [[ -n "${web_origin}" || -n "${SUPPORT_EMAIL:-}" ]]; then
       log_info "Rewriting SEO canonical/sitemap/legal URLs (${web_origin:-default origin})..."
       rewrite_seo_urls "${web_origin}" "${SUPPORT_EMAIL:-}" "${SEO_SOURCE_ORIGIN:-}" "${SEO_SOURCE_EMAIL:-}"
@@ -482,8 +615,15 @@ main() {
   fi
 
   if [[ "${DRY_RUN}" == "true" ]]; then
+    local dry_build_dir
+    dry_build_dir="$(resolve_web_build_dir "${project_dir}" "${RESOLVED_APP_FRAMEWORK}" "${WEB_BUILD_DIR:-}")"
     log_info "Resolved Configuration:"
-    log_info "  Flutter Dir : ${flutter_dir}"
+    log_info "  Project Dir : ${project_dir:-<unset>}"
+    log_info "  Framework   : ${RESOLVED_APP_FRAMEWORK}"
+    log_info "  Build Dir   : ${dry_build_dir}"
+    if [[ "${RESOLVED_APP_FRAMEWORK}" != "flutter" ]]; then
+      log_info "  Build Cmd   : ${js_build_cmd:-<unset>}"
+    fi
     log_info "  App Name    : ${RESOLVED_APP_NAME}"
     log_info "  Description : ${RESOLVED_APP_DESCRIPTION}"
     log_info "  Image Repo  : ${RESOLVED_IMAGE_REPOSITORY} (${RESOLVED_APP_VERSION})"

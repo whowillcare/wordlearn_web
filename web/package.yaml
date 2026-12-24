@@ -10,15 +10,15 @@ build:
   bump: patch
 
 images:
-  - name: flutter-web
+  - name: web-app
     path: .
     helm_image_key: image
 
 deploy:
   type: helm
-  namespace: flutter-web
+  namespace: web-app
   helm:
-    release: flutter-web
+    release: web-app
     chart: ./chart
     values:
       - ./chart/values.yaml
@@ -32,4 +32,4 @@ tunnel:
   replicas: 2
   expose:
     - hostname: "app.${CF_DOMAIN}"
-      service: "http://flutter-web.flutter-web.svc.cluster.local:80"
+      service: "http://web-app.web-app.svc.cluster.local:80"
